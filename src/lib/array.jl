@@ -1027,10 +1027,22 @@ end
 
 function _broadcast_fill(cx, op, r)
   y, _back = _pullback(cx, op, getindex_value(r))
-  back(Δ::AbstractFill) = (nothing, Fill(last(_back(getindex_value(Δ))), size(r)))
-  back(Δ::AbstractArray) = (nothing, last.(_back.(Δ)))
+  function back(Δ::AbstractFill)
+    dx = _fill_dx(_back(getindex_value(Δ)))
+    return (nothing, dx === nothing ? nothing : Fill(dx, size(r)))
+  end
+  function back(Δ::AbstractArray)
+    dxs = map(δ -> _fill_dx(_back(δ)), Δ)
+    all(isnothing, dxs) && return (nothing, nothing)
+    return (nothing, map(dx -> something(dx, zero(getindex_value(r))), dxs))
+  end
   return Fill(y, size(r)), back
 end
+
+# The cotangent of the element of the `Fill`. The pullback of a function like `sign` returns
+# `nothing` instead of a tuple, and that of one which ignores its argument `(nothing, nothing)`.
+_fill_dx(::Nothing) = nothing
+_fill_dx(dxs::Tuple) = last(dxs)
 
 # `sort` is a pure permutation of its input, so its pullback scatters the
 # cotangent back through the sorting permutation. Computing it via `sortperm`
