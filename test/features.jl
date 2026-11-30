@@ -992,6 +992,22 @@ end
   @test gt[1] == gv[1]
   @test collect(gt[2]) ≈ gv[2]
 
+  # https://github.com/FluxML/Zygote.jl/issues/1755 : a tuple written inline, or inside another
+  # broadcast, goes through ChainRules' lazy rules
+  x, t, tv = [1.0, 2.0], (0.5, 0.25), [0.5, 0.25]
+  @test gradient(x -> sum(x .* (3.0, 4.0)), x) == ([3.0, 4.0],)
+  @test gradient(x -> sum(abs2, x .- (3.0, 4.0)), x) == ([-4.0, -4.0],)
+  @test gradient(x -> sum((1.0, 2.0) .* x), x) == ([1.0, 2.0],)
+  @test gradient(x -> sum(abs2, x .* (3.0, 4.0) .+ 1), x) == ([24.0, 72.0],)
+  @test gradient(x -> sum(exp.(x .+ t)), x)[1] ≈ exp.(x .+ tv)
+  @test gradient(x -> sum((x .- t) ./ [2.0, 4.0]), x)[1] ≈ [0.5, 0.25]
+  @test gradient(x -> sum(tanh.(x .* t)), x)[1] ≈ tv .* (1 .- tanh.(x .* tv) .^ 2)
+  # the inner broadcast is smaller than the outer one
+  @test gradient(x -> sum(sin.(x .* t) .* [1 2 3]), x)[1] ≈ 6 .* tv .* cos.(x .* tv)
+  gx, gt = gradient((x, t) -> sum(exp.(x .+ t) ./ (2.0, 4.0)), x, t)
+  @test gx ≈ exp.(x .+ tv) ./ [2.0, 4.0]
+  @test gt isa Tuple && collect(gt) ≈ gx
+
   # closure captures y -- can't use ForwardDiff
   @test gradient((x,y) -> sum((z->z^2+y[1]).(x)), [1,2,3], [4,5]) == ([2, 4, 6], [3, 0])
   @test gradient((x,y) -> sum((z->z^2+y[1]), x), [1,2,3], [4,5]) == ([2, 4, 6], [3, 0])
