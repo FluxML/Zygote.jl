@@ -182,6 +182,17 @@ end
   @test gradient(x -> sum(Float32[1 0; 0 x[1]]), [2.0f0])[1] == Float32[1]     # typed_hvcat
   @test gradient(x -> sum(Float64[x[1]; x[2]; 5]), [1.0, 2.0])[1] == [1, 1]    # typed_vcat
   @test gradient(x -> sum(Float32[x[1] x[2] x[1]]), [3f0, 4f0])[1] == Float32[2, 1]  # x[1] used twice
+  # The literal's value doesn't reach the output, so its cotangent is `nothing` (#1769)
+  let x = [1.0, 2.0]
+    @test gradient(x -> sum(x) + argmax(Float32[x; 2x]), x) == ([1.0, 1.0],)        # typed_vcat
+    @test gradient(x -> sum(x) + length(Float32[x 2x]), x) == ([1.0, 1.0],)         # typed_hcat
+    @test gradient(x -> sum(x) + size(Float32[x 2x; x x], 1), x) == ([1.0, 1.0],)   # typed_hvcat
+  end
+  let loss(x, flip) = (R = Float32[0 -1; 1 0]; flip ? sum(abs2, R * x) : sum(abs2, x))
+    @test gradient(x -> loss(x, true), Float32[1, 2]) == (Float32[2, 4],)
+    @test gradient(x -> loss(x, false), Float32[1, 2]) == (Float32[2, 4],)
+  end
+  @test gradient(x -> length(Float32[x 1]), 1.0) == (nothing,)
   # `;;` / `;;;` n-dimensional concatenation -> hvncat
   @test gradient(x -> sum([x ;; 1.0]), 2.0) == (1.0,)
   @test gradient(x -> sum([x ;;; 5.0]), 2.0) == (1.0,)
