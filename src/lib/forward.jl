@@ -392,3 +392,82 @@ function _pullback(cx::Context{false}, ::typeof(vjp), f, x, u)
   end
   return vjp(f, x, u), vjp_pullback
 end
+
+## `ForwardDiff.jacobian` and `ForwardDiff.hessian` of a closure, differentiated by forward over reverse
+
+_pullback(cx::Context{false}, op::typeof(ForwardDiff.jacobian), f, x) = _forwarddiff_pullback(cx, op, f, x)
+_pullback(cx::Context{false}, op::typeof(ForwardDiff.hessian), f, x) = _forwarddiff_pullback(cx, op, f, x)
+
+function _forwarddiff_pullback(cx, op, f::F, x) where F
+  Base.issingletontype(F) && return _forwarddiff_fwdfwd(cx, op, f, x)
+  rng_before = _checkpoint_rng_state()
+  y = op(f, x)
+  rng = rng_before == _checkpoint_rng_state() ? nothing : rng_before
+  function forwarddiff_pullback(Δ)
+    Δ = unthunk_tangent(Δ)
+    Δ isa Union{Nothing,AbstractZero} && return nothing
+    ∂ = try
+      # Different chunks can sample different functions, which a single sweep cannot contract.
+      if rng !== nothing && ForwardDiff.chunksize(ForwardDiff.Chunk(x)) < length(x)
+        throw(ArgumentError("ForwardDiff used the default RNG across multiple chunks"))
+      end
+      _forwarddiff_fwdrev(op, f, x, Δ, rng)
+    catch e
+      e isa InterruptException && rethrow()
+      @warn """Zygote failed to differentiate `f` in `ForwardDiff.$(nameof(op))(f, x)` and falls back to ForwardDiff over ForwardDiff,
+      which cannot track gradients with respect to `f`. typeof(f) = $F""" exception=e maxlog=1 _id=hash((op, F))
+      return _with_checkpoint_rng(() -> _forwarddiff_fwdfwd(cx, op, f, x)[2](Δ), rng)
+    end
+    ∂ === nothing && return nothing
+    df, dx = ∂
+    return nothing, _fwdrev_accum_mutable(cx, f, df), dx
+  end
+  return y, forwarddiff_pullback
+end
+
+function _forwarddiff_fwdfwd(cx, op, f, x)
+  res, back = _pullback(cx, forwarddiff, x -> op(f, x), x)
+  return res, back ∘ unthunk_tangent
+end
+
+_fwdrev_accum_mutable(cx, x, dx) = dx
+_fwdrev_accum_mutable(cx::Context, x::Tuple, dx::Tuple) = map((xi, di) -> _fwdrev_accum_mutable(cx, xi, di), x, dx)
+function _fwdrev_accum_mutable(cx::Context, x, dx::NamedTuple{K}) where K
+  fields = map((k, d) -> _fwdrev_accum_mutable(cx, getfield(x, k), d), K, values(dx))
+  tangent = NamedTuple{K}(fields)
+  isimmutable(x) && return tangent
+  # Other paths through the outer pullback accumulate mutable fields in this Ref.
+  ref = grad_mut(cx, x)
+  ref[] = accum(ref[], tangent)
+  return ref
+end
+
+function _fwdrev_sweeps(sweep, indices, rng)
+  return mapreduce(accum, indices; init=nothing) do i
+    _with_checkpoint_rng(() -> sweep(i), rng)
+  end
+end
+
+function _forwarddiff_fwdrev(::typeof(ForwardDiff.jacobian), f, x, Δ, rng)
+  T = _fwdrev_tag(f, x)
+  # Row i contracts the derivative of the Zygote pullback seeded at output i.
+  return _fwdrev_sweeps(axes(Δ, 1), rng) do i
+    v = reshape(view(Δ, i, :), size(x))
+    y, back = _pullback(f, _dualize(T, x, v))
+    seed = OneElement(one(ForwardDiff.valtype(T, eltype(y))), Tuple(CartesianIndices(y)[i]), axes(y))
+    return _fwdrev_partial(T, nothing, unthunk_tangent(back(seed)))
+  end
+end
+
+function _forwarddiff_fwdrev(::typeof(ForwardDiff.hessian), f, x, Δ, rng)
+  T = _fwdrev_tag(f, x)
+  # Column j contracts the mixed partial of the Zygote gradient along Δ[:, j] and e_j.
+  return _fwdrev_sweeps(axes(Δ, 2), rng) do j
+    v = reshape(view(Δ, :, j), size(x))
+    xd = _dualize(T, x, v)
+    S = _fwdrev_tag(f, xd)
+    y, back = _pullback(f, _dualize(S, xd, LinearIndices(x) .== j))
+    g = d -> _fwdrev_partial1(T, _fwdrev_partial1(S, d))
+    return _fwdrev_map(g, nothing, nothing, unthunk_tangent(back(sensitivity(y))))
+  end
+end
