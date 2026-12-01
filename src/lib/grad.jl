@@ -1,3 +1,5 @@
+import Random
+
 macro which(ex)
   @capture(ex, f_(args__)) || error("Zygote.@which f(args...)")
   :(InteractiveUtils.@which adjoint(Context(), $(esc(f)), $(esc.(args)...)))
@@ -13,15 +15,48 @@ intermediate results from the forward pass of `f` will not be stored. Instead th
 pass will be repeated, when computing the derivative.
 This saves memory at the cost of increasing execution time.
 
+Recomputation starts from the forward pass's state of `Random.default_rng()` and, when CUDA
+is loaded and functional, `CUDA.default_rng()` on the active device. These generators resume
+from their pre-recomputation state afterward.
+
 !!! warning
-    If `f` is not a pure function, `checkpointed` will likely give wrong results.
+    Other side effects can give incorrect results. This includes draws from independent
+    RNGs, cuRAND-backed calls such as `CUDA.rand(Float32, ...)`, and draws on other devices.
 """
 checkpointed(f, xs...) = f(xs...)
 
+_checkpoint_cuda_rng_state(::Val) = nothing
+_with_checkpoint_cuda_rng(f, ::Nothing) = f()
+
+_checkpoint_rng_state() = (copy(Random.default_rng()), _checkpoint_cuda_rng_state(Val(:CUDA)))
+@non_differentiable _checkpoint_rng_state()
+
+function _with_checkpoint_rng(f, (cpu_state, cuda_state))
+    rng = Random.default_rng()
+    current = copy(rng)
+    try
+        copy!(rng, cpu_state)
+        return _with_checkpoint_cuda_rng(f, cuda_state)
+    finally
+        copy!(rng, current)
+    end
+end
+
+# Differentiate the recomputation while keeping RNG state changes out of higher-order AD.
+function _pullback(ctx::AContext, ::typeof(_with_checkpoint_rng), f, state)
+    y, back = _with_checkpoint_rng(() -> _pullback(ctx, f), state)
+    function replay_pullback(Δ)
+        df = back(Δ)
+        return df === nothing ? nothing : (nothing, only(df), nothing)
+    end
+    return y, replay_pullback
+end
+
 function Zygote._pullback(ctx::Zygote.AContext, ::typeof(checkpointed), f, xs...)
+    rng_state = _checkpoint_rng_state()
     y = f(xs...)
     function pullback_checkpointed(Δy)
-        y, pb = Zygote._pullback(ctx, f, xs...)
+        _, pb = _with_checkpoint_rng(() -> Zygote._pullback(ctx, f, xs...), rng_state)
         return (nothing, pb(Δy)...)
     end
     return y, pullback_checkpointed

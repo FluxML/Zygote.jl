@@ -124,14 +124,22 @@ _reshape_pullback(Δ::AbstractZero, sz) = Δ
 for (typed, untyped) in ((:typed_hcat, :hcat), (:typed_vcat, :vcat))
   @eval function _pullback(cx::AContext, ::typeof(Base.$typed), ::Type{T}, xs...) where {T}
     y, back = _pullback(cx, $untyped, xs...)
-    $(Symbol(typed, :_pullback))(Δ) = (nothing, nothing, Base.tail(back(Δ))...)
+    function $(Symbol(typed, :_pullback))(Δ)
+      dxs = back(Δ)
+      dxs === nothing && return nothing  # e.g. the literal's value is not used
+      return (nothing, nothing, Base.tail(dxs)...)
+    end
     return Base.$typed(T, xs...), $(Symbol(typed, :_pullback))
   end
 end
 
 function _pullback(cx::AContext, ::typeof(Base.typed_hvcat), ::Type{T}, rows::Tuple{Vararg{Int}}, xs...) where {T}
   y, back = _pullback(cx, hvcat, rows, xs...)
-  typed_hvcat_pullback(Δ) = (nothing, nothing, nothing, Base.tail(Base.tail(back(Δ)))...)
+  function typed_hvcat_pullback(Δ)
+    dxs = back(Δ)
+    dxs === nothing && return nothing
+    return (nothing, nothing, nothing, Base.tail(Base.tail(dxs))...)
+  end
   return Base.typed_hvcat(T, rows, xs...), typed_hvcat_pullback
 end
 
