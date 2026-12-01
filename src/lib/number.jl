@@ -5,11 +5,12 @@ function ChainRulesCore.rrule(
     return convert(T, x), convert_pullback
 end
 
-# The conjugate derivative of `x^p`. For `p == 0` it is zero everywhere: `p * x^(p - 1)` would
-# be `0 * Inf`, i.e. `NaN`, at `x == 0`.
+# The conjugate derivative of `x^p`. For `p == 0` it is zero everywhere, and is returned before
+# `x^(p - 1)` is evaluated: that is `inv(x)`, which throws for `x == 0//1` and would give
+# `0 * Inf == NaN` for floats. The zero has the type the general formula would give.
 function _literal_pow_df(x, ::Val{p}) where {p}
-    df = conj(p * Base.literal_pow(^, x, Val(p - 1)))
-    return p == 0 ? zero(df) : df
+    p == 0 && return zero(conj(p * inv(oneunit(x))))
+    return conj(p * Base.literal_pow(^, x, Val(p - 1)))
 end
 
 function ChainRulesCore.rrule(

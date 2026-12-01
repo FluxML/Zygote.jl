@@ -77,6 +77,13 @@ end
   @test gradient(x -> 1.0 * x^0 + 2.0 * x^1 + 3.0 * x^2, 0.0) == (2.0,)
   @test gradient(x -> sum(1.0 .* x .^ 0 .+ 2.0 .* x .+ 3.0 .* x .^ 2), [0.0, 1.0]) == ([2.0, 8.0],)
   @test gradient(x -> sum(x .^ 0), [1, 0]) == ([0.0, 0.0],)
+  @testset "literal x^0 with rational input" begin
+    @test gradient(x -> x^0, 0//1) == (0//1,)
+    @test gradient(x -> x^0, 3//2) == (0//1,)
+    @test gradient(x -> sum(x .^ 0), [0//1, 1//1]) == ([0//1, 0//1],)
+    @test gradient(x -> x^2, 0//1) == (0//1,)
+    @test gradient(x -> x^1, 3//2) == (1//1,)
+  end
 
   # https://github.com/FluxML/Zygote.jl/issues/1696 : a runtime exponent has its own rule
   @testset "broadcasted runtime power: p = $p" for p in (0.5, 2.0, 2.5f0, 3, 1, 0, -1, -2)
