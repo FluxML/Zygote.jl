@@ -125,3 +125,72 @@ using ForwardDiff
   # this returns (nothing,) -- now prints a warning
   @test_broken Zygote.gradient(y->gradf1218(x,y), y) == ones(5)
 end
+
+using FiniteDifferences: central_fdm, grad, to_vec
+using Random
+using Zygote: jvp, vjp
+
+@testset "jvp and vjp" begin
+  fdgrad(f, args...) = grad(central_fdm(5, 1), f, args...)
+  flat(g) = first(to_vec(g))
+  mlp(m, x) = m.W2 * tanh.(m.W1 * x .+ m.b1) .+ m.b2
+  Random.seed!(0)
+  m = (W1 = randn(3, 2), b1 = randn(3), W2 = randn(2, 3), b2 = randn(2))
+  x, v, u = randn(2, 4), randn(2, 4), randn(2, 4)
+  jvp_ref(m, x, v) = ForwardDiff.derivative(t -> mlp(m, x .+ t .* v), 0.0)
+  vjp_ref(m, x, u) = reshape(ForwardDiff.jacobian(z -> mlp(m, z), x)' * vec(u), size(x))
+
+  @test jvp(z -> mlp(m, z), x, v) ≈ jvp_ref(m, x, v)
+  @test vjp(z -> mlp(m, z), x, u) ≈ vjp_ref(m, x, u)
+  for (op, ref) in ((jvp, jvp_ref), (vjp, vjp_ref))
+    pen(m, x, v) = sum(abs2, op(z -> mlp(m, z), x, v))
+    pen_ref(m, x, v) = sum(abs2, ref(m, x, v))
+    @test flat(gradient(pen, m, x, v)) ≈ flat(fdgrad(pen_ref, m, x, v)) rtol = 1e-6
+  end
+
+  # tuples, a scalar, and a cotangent that is partly `nothing`
+  f(xs) = (xs[1] * sum(xs[2]), sin.(xs[2]))
+  xs, vs = (2.0, [1.0, 2.0]), (0.5, [1.0, -1.0])
+  pen_jvp(a, b) = (y = jvp(f, (a, b), vs); y[1]^2 + sum(y[2]))
+  pen_jvp_ref(a, b) = (y = ForwardDiff.derivative(t -> [f((a + t * vs[1], b .+ t .* vs[2]))...;], 0.0); y[1]^2 + sum(y[2:3]))
+  @test flat(gradient(pen_jvp, xs...)) ≈ flat(fdgrad(pen_jvp_ref, xs...)) rtol = 1e-6
+  pen_vjp(a, b) = sum(abs2, vjp(f, (a, b), (1.5, nothing))[2])
+  @test flat(gradient(pen_vjp, xs...)) ≈ flat(fdgrad(pen_vjp, xs...)) rtol = 1e-6
+
+  # third order: within `hessian`, and nested
+  w, x3 = [0.3, -0.2, 0.5], [0.1, 0.2, 0.3]
+  g(z) = sin.(z) .* sum(z)
+  h1(x) = sum(abs2, vjp(g, x, w))
+  @test hessian(h1, x3) ≈ ForwardDiff.hessian(x -> sum(abs2, ForwardDiff.jacobian(g, x)' * w), x3)
+  h2(x) = sum(abs2, jvp(y -> vjp(g, y, w), x, w))
+  @test gradient(h2, x3)[1] ≈ fdgrad(h2, x3)[1] rtol = 1e-6
+
+  # `hessian` with respect to what `f` closes over, and to the cotangent of a constant `jvp`
+  gw(a, z) = sin.(a) .* z .^ 2 .+ a .* sum(z)
+  h3(a) = sum(abs2, jvp(z -> gw(a, z), x3, w)) + sum(abs2, a .* jvp(g, x3, w))
+  h3_ref(a) = sum(abs2, ForwardDiff.derivative(t -> gw(a, x3 .+ t .* w), 0.0)) +
+    sum(abs2, a .* ForwardDiff.derivative(t -> g(x3 .+ t .* w), 0.0))
+  @test hessian(h3, w) ≈ ForwardDiff.hessian(h3_ref, w)
+
+  # a mutable struct, used twice inside `f` and once outside
+  mutable struct VJPWeights
+    W::Matrix{Float64}
+  end
+  W0, z2 = [1.0 2; 3 4], x3[1:2]
+  loss(mw) = sum(abs2, vjp(z -> mw.W * sin.(z) .+ mw.W * z, z2, w[1:2])) + sum(mw.W)
+  loss_ref(W) = sum(abs2, (cos.(z2) .+ 1) .* (W' * w[1:2])) + sum(W)
+  @test gradient(loss, VJPWeights(W0))[1].W ≈ ForwardDiff.gradient(loss_ref, W0)
+
+  @test gradient(c -> real(sum(jvp(z -> c .* z .^ 2, x3, w))), 1.0 + 2.0im)[1] ≈ sum(2 .* x3 .* w)
+
+  # a dropout mask drawn like its input, as `NNlib.dropout` does: the same in the backward pass of `vjp`
+  drop(h) = h .* (rand!(similar(h)) .> 0.5)
+  a, z, d = 1.5, randn(10, 10), randn(10, 10)  # enough for bulk random draws
+  Random.seed!(1); mask = rand(10, 10) .> 0.5
+  Random.seed!(1)
+  @test jvp(z -> a .* drop(z), z, d) ≈ a .* mask .* d
+  Random.seed!(1)
+  @test gradient(a -> sum(abs2, vjp(z -> a .* drop(z), z, d)), a)[1] ≈ 2a * sum(abs2, mask .* d)
+
+  @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
+end

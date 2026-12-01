@@ -1,4 +1,5 @@
 using Zygote, Test, LinearAlgebra
+import Random
 using Zygote: Params, gradient, forwarddiff
 using FillArrays: Fill
 using Zygote.IRTools: IR, argument!, xcall, return!
@@ -17,6 +18,32 @@ using Zygote.IRTools: IR, argument!, xcall, return!
             @test y_cp == y_ref
             @test pb_cp(setup.dy) == (nothing, pb_ref(setup.dy)...)
         end
+    end
+
+    @testset "checkpointed random draws" begin
+        x = collect(1.0:16.0)
+        loss(x) = sum(abs2, x .* (rand(length(x)) .> 0.5))
+
+        Random.seed!(1)
+        y, back = pullback(loss, x)
+        dx = only(back(1.0))
+        between, after = rand(), rand()
+
+        Random.seed!(1)
+        y_cp, back_cp = pullback(Zygote.checkpointed, loss, x)
+        @test y_cp == y
+        @test rand() == between
+        @test last(back_cp(1.0)) == dx
+        @test last(back_cp(1.0)) == dx
+        @test rand() == after
+    end
+
+    @testset "higher-order checkpointed random draws" begin
+        cubic(x) = Zygote.checkpointed(y -> rand() * y^3, x)
+        Random.seed!(1)
+        expected = 12 * rand()
+        Random.seed!(1)
+        @test only(gradient(x -> only(gradient(cubic, x)), 2.0)) ≈ expected
     end
 
     mutable struct CountCalls
@@ -1018,6 +1045,22 @@ end
   @test gt[1] == gv[1]
   @test collect(gt[2]) ≈ gv[2]
 
+  # https://github.com/FluxML/Zygote.jl/issues/1755 : a tuple written inline, or inside another
+  # broadcast, goes through ChainRules' lazy rules
+  x, t, tv = [1.0, 2.0], (0.5, 0.25), [0.5, 0.25]
+  @test gradient(x -> sum(x .* (3.0, 4.0)), x) == ([3.0, 4.0],)
+  @test gradient(x -> sum(abs2, x .- (3.0, 4.0)), x) == ([-4.0, -4.0],)
+  @test gradient(x -> sum((1.0, 2.0) .* x), x) == ([1.0, 2.0],)
+  @test gradient(x -> sum(abs2, x .* (3.0, 4.0) .+ 1), x) == ([24.0, 72.0],)
+  @test gradient(x -> sum(exp.(x .+ t)), x)[1] ≈ exp.(x .+ tv)
+  @test gradient(x -> sum((x .- t) ./ [2.0, 4.0]), x)[1] ≈ [0.5, 0.25]
+  @test gradient(x -> sum(tanh.(x .* t)), x)[1] ≈ tv .* (1 .- tanh.(x .* tv) .^ 2)
+  # the inner broadcast is smaller than the outer one
+  @test gradient(x -> sum(sin.(x .* t) .* [1 2 3]), x)[1] ≈ 6 .* tv .* cos.(x .* tv)
+  gx, gt = gradient((x, t) -> sum(exp.(x .+ t) ./ (2.0, 4.0)), x, t)
+  @test gx ≈ exp.(x .+ tv) ./ [2.0, 4.0]
+  @test gt isa Tuple && collect(gt) ≈ gx
+
   # closure captures y -- can't use ForwardDiff
   @test gradient((x,y) -> sum((z->z^2+y[1]).(x)), [1,2,3], [4,5]) == ([2, 4, 6], [3, 0])
   @test gradient((x,y) -> sum((z->z^2+y[1]), x), [1,2,3], [4,5]) == ([2, 4, 6], [3, 0])
@@ -1131,6 +1174,13 @@ end
 
   # nested AD evaluates them eagerly
   @test gradient(w -> sum(gradient(ŷ -> sum(abs2.(ŷ .- t) .* w), ŷ)[1]), ones(3))[1] ≈ 2 .* (ŷ .- t)
+
+  # not a thunk of `nothing`, which would reach `@adjoint` pullbacks in nested AD (#1779)
+  x, mask = [0.5, -2.0, 3.0], [true, false, true]
+  @test Zygote._pullback(Zygote.Context(), (x, m) -> sum(x .* m), x, mask)[2](1.0)[3] === nothing
+  for f in [y -> sum(abs2, y .* mask), y -> sum(abs2, y .* (y .> 0)), y -> sum(abs2, real.(y .* mask))]
+    @test gradient(x -> sum(abs2, gradient(f, x)[1]), x)[1] ≈ 8 .* mask .* x
+  end
 end
 
 @testset "nested broadcast trees" begin

@@ -5,10 +5,33 @@ using CUDA.CUSPARSE: CuSparseMatrixCSC
 using FillArrays: Fill
 using ChainRulesCore: ChainRulesCore, ProjectTo, NoTangent, unthunk
 using Zygote: Grads
-using Random: randn!
+using Random: Random, randn!
 import FiniteDifferences
 
 CUDA.allowscalar(false)
+
+@testset "checkpointed CUDA random draws" begin
+  x = cu(collect(1f0:16f0))
+  rng = CUDA.default_rng()
+  function loss(x)
+    mask = Zygote.ignore_derivatives() do
+      rand(CUDA.default_rng(), Float32, size(x)) .> 0.5f0
+    end
+    return sum(abs2, x .* mask)
+  end
+
+  Random.seed!(rng, 1)
+  y, back = pullback(loss, x)
+  dx = collect(only(back(1f0)))
+  between, after = collect(rand(rng, 4)), collect(rand(rng, 4))
+
+  Random.seed!(rng, 1)
+  y_cp, back_cp = pullback(Zygote.checkpointed, loss, x)
+  @test y_cp == y
+  @test collect(rand(rng, 4)) == between
+  @test collect(last(back_cp(1f0))) == dx
+  @test collect(rand(rng, 4)) == after
+end
 
 function gradcheck_gpu(f, xs...)
     grad_zygote = gradient(f, xs...)
@@ -685,4 +708,44 @@ end
   gA = gradient(A -> sum(abs2, A + Bg), Ag)[1]
   @test gA isa CuSparseMatrixCSC{Float32}
   @test collect(gA.nzVal) ≈ gradient(A -> sum(abs2, A + B), A)[1].nzval
+end
+
+@testset "jvp and vjp" begin
+  mlp(m, x) = m.W2 * tanh.(m.W1 * x .+ m.b1) .+ m.b2
+  m = (W1 = randn(Float32, 3, 2), b1 = randn(Float32, 3), W2 = randn(Float32, 2, 3), b2 = randn(Float32, 2))
+  x, v = randn(Float32, 2, 4), randn(Float32, 2, 4)
+  @testset "$op" for op in (Zygote.jvp, Zygote.vjp)
+    pen(m, x, v) = sum(abs2, op(z -> mlp(m, z), x, v))
+    gm, gx, gv = gradient(pen, m, x, v)
+    gm_gpu, gx_gpu, gv_gpu = gradient(pen, map(cu, m), cu(x), cu(v))
+    @test gx_gpu isa CuArray{Float32}
+    @test collect(gx_gpu) ≈ gx
+    @test collect(gv_gpu) ≈ gv
+    @test collect(gm_gpu.W1) ≈ gm.W1
+  end
+end
+
+@testset "CUDA dropout in jvp and vjp" begin
+  x = cu(ones(Float32, 32))
+  rng = CUDA.default_rng()
+
+  function drop(x)
+    keep = Zygote.ignore_derivatives() do
+      Random.rand!(CUDA.default_rng(), similar(x)) .> 0.5f0
+    end
+    return x .* keep
+  end
+
+  Random.seed!(rng, 2)
+  expected = collect(drop(x))
+  expected_next = collect(rand(rng, 4))
+
+  Random.seed!(rng, 2)
+  @test collect(Zygote.jvp(drop, x, x)) == expected
+
+  Random.seed!(rng, 2)
+  y, back = pullback(w -> Zygote.vjp(z -> drop(w .* z), x, x), 1f0)
+  @test collect(y) == expected
+  @test back(y) == (sum(abs2, expected),)
+  @test collect(rand(rng, 4)) == expected_next
 end
