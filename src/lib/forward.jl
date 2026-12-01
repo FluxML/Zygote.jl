@@ -269,7 +269,7 @@ which may be real numbers, arrays of them, or tuples and named tuples of these.
 so that random draws such as a dropout mask are repeated. Other random number generators are not reset.
 Within implicit `Params` this falls back to reverse over reverse.
 
-See also [`nested_withgradient`](@ref Zygote.nested_withgradient), [`hvp`](@ref Zygote.hvp).
+See also [`nested_withgradient`](@ref Zygote.nested_withgradient).
 
 ```jldoctest; setup=:(using Zygote)
 julia> penalty(w, x) = sum(abs2, only(Zygote.nested_gradient(z -> sum(w .* z.^3) / 3, x)));
@@ -323,19 +323,3 @@ function _withgradient_seed(::Type{T}, y::Tuple, Δ) where {T}
 end
 _withgradient_seed(::Type{T}, y::NamedTuple{K}, Δ) where {T,K} =
   NamedTuple{K}(_withgradient_seed(T, Tuple(y), Δ === nothing ? nothing : Tuple(Δ)))
-
-"""
-    hvp(f, x, v)
-
-Hessian-vector product `∑ⱼ ∂²f/∂x[i]∂x[j] * v[j]` for real-valued `f`, by forward over reverse mode:
-one ForwardDiff sweep through the Zygote gradient of `f`. Returns `nothing` if `f` does not depend on `x`.
-`x` and `v` may be real numbers, arrays of them, or tuples and named tuples of these.
-
-```jldoctest; setup=:(using Zygote)
-julia> Zygote.hvp(x -> x[1]^2 * x[2], [1.0, 2.0], [1.0, 0.0])
-2-element Vector{Float64}:
- 4.0
- 2.0
-```
-"""
-hvp(f, x, v) = _fwdrev(f, (x,), (v,), _sensitivity_seed)[2]

@@ -13,7 +13,6 @@ Zygote.jacobian
 Zygote.hessian
 Zygote.hessian_reverse
 Zygote.diaghessian
-Zygote.hvp
 ```
 
 To differentiate a function that itself computes a gradient, such as a loss with a gradient penalty,

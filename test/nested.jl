@@ -1,5 +1,5 @@
 using Zygote, Test, ForwardDiff, FiniteDifferences, Random, LinearAlgebra
-using Zygote: nested_gradient, nested_withgradient, hvp
+using Zygote: nested_gradient, nested_withgradient
 
 fdgrad(f, args...) = FiniteDifferences.grad(central_fdm(5, 1), f, args...)
 
@@ -44,15 +44,6 @@ end
   aux(m, x) = (r = nested_withgradient(z -> (f(m, z), mlp(m, z)), x); sum(r.val[2]) + sum(abs2, only(r.grad)))
   aux_ref(m, x) = sum(mlp(m, x)) + sum(abs2, only(gradient(z -> f(m, z), x)))
   @test approx(gradient(aux, m, x), fdgrad(aux_ref, m, x))
-end
-
-@testset "hvp" begin
-  f(x) = sum(abs2, x) * sum(sin, x)
-  x0, v = randn(5), randn(5)
-  @test hvp(f, x0, v) ≈ hessian(f, x0) * v
-  @test all(hvp(((a, b),) -> a^2 * b, (1.0, 2.0), (1.0, 0.0)) .≈ (4.0, 2.0))
-  @test hvp(f, 2.0, 1.0) ≈ hessian(f, 2.0)
-  @test hvp(_ -> 1.0, x0, v) === nothing
 end
 
 @testset "mutation and randomness inside nested_gradient" begin
