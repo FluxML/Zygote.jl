@@ -536,3 +536,42 @@ end
         t.a, Δ -> (NoTangent(), @thunk(Tangent{TwoFields}(a = Δ)))
     @test gradient(a -> (t = TwoFields(a, 2.0); first_field(t) + first_field(t)), 1.0) == (2.0,)
 end
+
+@testset "Adjoints of the plumbing functions" begin
+    cx = Zygote.Context()
+    x, dx, d = rand(Float32, 3, 2), rand(Float32, 3, 2), rand(Float32, 3, 2)
+
+    for f in (Zygote.unthunk_tangent, Zygote.wrap_chainrules_output, Zygote.wrap_chainrules_input), a in (1.5, x)
+        y, back = Zygote._pullback(cx, f, a)
+        @test y === f(a)
+        @test back(d) === (nothing, d)
+    end
+
+    y, back = Zygote._pullback(cx, Zygote.z2d, dx, x)
+    @test y === dx
+    @test back(d) === (nothing, d, nothing)
+    y, back = Zygote._pullback(cx, Zygote.z2d, 1.5, (1.0, 2.0))
+    @test y === 1.5
+    @test back(2.0) === (nothing, 2.0, nothing)
+
+    y, back = Zygote._pullback(cx, Zygote._project, x, dx)
+    @test y === dx
+    @test back(d) === (nothing, nothing, d)
+    @test_throws DimensionMismatch Zygote._pullback(cx, Zygote._project, x, rand(Float32, 2, 3))
+
+    y, back = Zygote._pullback(cx, Zygote.accum_param, cx, x, dx)
+    @test y === dx
+    @test back(d) === (nothing, nothing, nothing, d)
+
+    t = (1.0, [1.0], nothing)
+    y, back = Zygote._pullback(cx, Zygote.gradindex, t, 2)
+    @test y === t[2]
+    @test back(d) === (nothing, (nothing, d, nothing), nothing)
+
+    # reverse over reverse, through the rules above
+    W, v = randn(Float32, 4, 3), randn(Float32, 3)
+    inner(w) = gradient(w -> sum(tanh.(w * v)), w)[1]
+    t = tanh.(W * v)
+    s = 1 .- t .^ 2
+    @test gradient(w -> sum(abs2, inner(w)), W)[1] ≈ (-4 .* s .^ 2 .* t) * v' .* sum(abs2, v)
+end
