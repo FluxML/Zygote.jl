@@ -194,3 +194,59 @@ using Zygote: jvp, vjp
 
   @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
 end
+
+@testset "ForwardDiff Jacobian and Hessian closure cotangents" begin
+  w = (a=4.0, b=[5.0])
+  x = [2.0 3.0]
+
+  jac(w, x) = ForwardDiff.jacobian(x) do z
+    b = w.b[1]
+    [w.a*z[1]^2 b*z[1]*z[2]; z[2]^2 b*z[1]]
+  end
+  J, back_jac = pullback(jac, w, x)
+  @test J == [16.0 0; 0 6; 15 10; 5 0]
+  @test back_jac([2.0 3; 5 7; 11 13; 17 19]) == ((a=8.0, b=[76.0]), [81.0 69.0])
+
+  hess(w, x) = ForwardDiff.hessian(z -> w.a*z[1]^2*z[2] + w.b[1]*z[2]^3, x)
+  H, back_hess = pullback(hess, w, x)
+  @test H == [24.0 16; 16 90]
+  @test back_hess([2.0 3; 5 7]) == ((a=44.0, b=[126.0]), [64.0 226.0])
+
+  # a mutable struct, used twice inside `f` and once outside
+  mutable struct JacobianScale
+    a::Float64
+  end
+  (s::JacobianScale)(x) = s.a .* x.^3
+  loss(s, x) = s.a + sum(ForwardDiff.jacobian(z -> s(z) .+ s(z), x))
+  @test gradient(loss, JacobianScale(4.0), x) == ((a=79.0,), [96.0 144.0])
+
+  # captured arrays of structs
+  @test gradient((ps, x) -> sum(ForwardDiff.jacobian(z -> ps[1].a .* z.^3, x)), [(a=4.0,)], x)[1] == [(a=39.0,)]
+
+  # ForwardDiff over Zygote over the rule, after it ran with plain cotangents
+  inner(θ) = gradient(W -> sum(θ .* ForwardDiff.jacobian(z -> W * z.^2, [2.0, 3.0])), [1.0 2; 3 4])[1]
+  inner([1.0 2; 3 4])
+  @test ForwardDiff.jacobian(inner, [1.0 2; 3 4]) ≈ Diagonal([4.0, 4, 6, 6])
+
+  # implicit `Params` keep falling back, with a warning
+  W = [1.0 2; 3 4]
+  @test_logs (:warn, r"cannot track gradients") match_mode=:any begin
+    @test gradient(() -> sum(ForwardDiff.jacobian(z -> W * z.^2, [2.0, 3.0])), Params([W]))[W] === nothing
+  end
+
+  random_jac(a, x) = ForwardDiff.jacobian(z -> rand() .* a .* z.^2, x)
+  J, back_random = pullback(random_jac, 4.0, x)
+  Δ = [2.0 3; 5 7]
+  da, dx = back_random(Δ)
+  @test da ≈ sum(J .* Δ) / 4
+  @test dx ≈ (J[1, 1] / x[1]) .* [2.0 7.0]
+
+  mutating_jac(w, x) = sum(ForwardDiff.jacobian(x) do z
+    y = copy(z)
+    y[1] = w * z[1]^2
+    y
+  end)
+  @test_logs (:warn, r"falls back to ForwardDiff over ForwardDiff") begin
+    @test gradient(mutating_jac, 4.0, [2.0]) == (nothing, [8.0])
+  end
+end

@@ -392,3 +392,92 @@ function _pullback(cx::Context{false}, ::typeof(vjp), f, x, u)
   end
   return vjp(f, x, u), vjp_pullback
 end
+
+## `ForwardDiff.jacobian` and `ForwardDiff.hessian` of a closure, differentiated by forward over reverse
+
+_pullback(cx::Context{false}, op::typeof(ForwardDiff.jacobian), f, x) = _forwarddiff_pullback(cx, op, f, x)
+_pullback(cx::Context{false}, op::typeof(ForwardDiff.hessian), f, x) = _forwarddiff_pullback(cx, op, f, x)
+
+function _forwarddiff_pullback(cx, op, f::F, x) where F
+  Base.issingletontype(F) && return _forwarddiff_fwdfwd(cx, op, f, x)
+  rng_before = _checkpoint_rng_state()
+  y = op(f, x)
+  rng_state = rng_before == _checkpoint_rng_state() ? nothing : rng_before
+  function forwarddiff_pullback(Δ)
+    Δ = unthunk_tangent(Δ)
+    Δ isa Union{Nothing,AbstractZero} && return nothing
+    ∂ = try
+      # Different chunks can sample different functions, which a single sweep cannot contract.
+      if rng_state !== nothing && ForwardDiff.chunksize(ForwardDiff.Chunk(x)) < length(x)
+        throw(ArgumentError("ForwardDiff used a default RNG across multiple chunks"))
+      end
+      _forwarddiff_fwdrev(cx, op, f, x, Δ, rng_state)
+    catch e
+      e isa InterruptException && rethrow()
+      @warn """Zygote cannot differentiate `ForwardDiff.$(nameof(op))(f, x)` by forward over reverse mode,
+      and falls back to ForwardDiff over ForwardDiff, which cannot track gradients with respect to `f`.
+      typeof(f) = $F""" exception=e maxlog=1 _id=hash((op, F))
+      return _with_checkpoint_rng(() -> _forwarddiff_fwdfwd(cx, op, f, x)[2](Δ), rng_state)
+    end
+    ∂ === nothing && return nothing
+    return (nothing, ∂...)
+  end
+  return y, forwarddiff_pullback
+end
+
+function _forwarddiff_fwdfwd(cx, op, f, x)
+  res, back = _pullback(cx, forwarddiff, x -> op(f, x), x)
+  return res, back ∘ unthunk_tangent
+end
+
+function _fwdrev_sweeps(sweep, indices, rng_state)
+  return mapreduce(accum, indices; init = nothing) do i
+    _with_checkpoint_rng(() -> sweep(i), rng_state)
+  end
+end
+
+# The Zygote pullback of `f` at the duals `xd`, seeded with `seed(y)`, with `g` applied to the numbers of its tangents
+function _fwdrev_sweep(seed, g, mut, f, x, xd)
+  icx = Context()
+  y, back = _pullback(icx, f, xd)
+  ∂f, ∂x = something(back(seed(y)), (nothing, nothing))
+  m = FwdRevMutables(mut, icx)
+  return (_fwdrev_map(g, m, f, ∂f), _fwdrev_map(g, m, x, ∂x))
+end
+
+_fwdrev_onehot(x, j) = LinearIndices(x) .== j
+
+function _forwarddiff_fwdrev(cx, ::typeof(ForwardDiff.jacobian), f, x, Δ, rng_state)
+  T = _fwdrev_tag(f, x, Δ)
+  g = d -> _fwdrev_partial1(T, d)
+  mut = FwdRevMutables(cx)
+  ∂ = if size(Δ, 1) <= size(Δ, 2)
+    # Row i: the pullback at `x + ε Δ[i, :]`, seeded at output i
+    _fwdrev_sweeps(axes(Δ, 1), rng_state) do i
+      _fwdrev_sweep(g, mut, f, x, _dualize(T, x, reshape(view(Δ, i, :), size(x)))) do y
+        OneElement(one(ForwardDiff.valtype(T, eltype(y))), Tuple(CartesianIndices(y)[i]), axes(y))
+      end
+    end
+  else
+    # Column j: the pullback at `x + ε e_j`, seeded with Δ[:, j]
+    _fwdrev_sweeps(axes(Δ, 2), rng_state) do j
+      _fwdrev_sweep(y -> reshape(view(Δ, :, j), size(y)), g, mut, f, x, _dualize(T, x, _fwdrev_onehot(x, j)))
+    end
+  end
+  _fwdrev_commit!(mut)
+  return ∂
+end
+
+function _forwarddiff_fwdrev(cx, ::typeof(ForwardDiff.hessian), f, x, Δ, rng_state)
+  T = _fwdrev_tag(f, x, Δ)
+  mut = FwdRevMutables(cx)
+  # Column j: the mixed partial of the Zygote gradient along Δ[:, j] and e_j
+  ∂ = _fwdrev_sweeps(axes(Δ, 2), rng_state) do j
+    xd = _dualize(T, x, reshape(view(Δ, :, j), size(x)))
+    S = _fwdrev_tag(f, xd, Δ)
+    g = d -> _fwdrev_partial1(T, _fwdrev_partial1(S, d))
+    _fwdrev_sweep(sensitivity, g, mut, f, x, _dualize(S, xd, _fwdrev_onehot(x, j)))
+  end
+  _fwdrev_commit!(mut)
+  return ∂
+end

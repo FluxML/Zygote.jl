@@ -31,6 +31,8 @@ _with_checkpoint_cuda_rng(f, ::Nothing) = f()
 _checkpoint_rng_state() = (copy(Random.default_rng()), _checkpoint_cuda_rng_state(Val(:CUDA)))
 @non_differentiable _checkpoint_rng_state()
 
+_with_checkpoint_rng(f, ::Nothing) = f()
+
 function _with_checkpoint_rng(f, (cpu_state, cuda_state))
     rng = Random.default_rng()
     current = copy(rng)

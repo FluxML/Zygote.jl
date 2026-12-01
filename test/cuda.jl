@@ -7,6 +7,7 @@ using ChainRulesCore: ChainRulesCore, ProjectTo, NoTangent, unthunk
 using Zygote: Grads
 using Random: Random, randn!
 import FiniteDifferences
+import ForwardDiff
 
 CUDA.allowscalar(false)
 
@@ -747,5 +748,26 @@ end
   y, back = pullback(w -> Zygote.vjp(z -> drop(w .* z), x, x), 1f0)
   @test collect(y) == expected
   @test back(y) == (sum(abs2, expected),)
+  @test collect(rand(rng, 4)) == expected_next
+end
+
+@testset "ForwardDiff closure gradients replay CUDA random draws" begin
+  x = Float32[1, 2, 3]
+  rng = CUDA.default_rng()
+  draw() = collect(rand(CUDA.default_rng(), Float32, length(x)))
+  function loss(w)
+    J = ForwardDiff.jacobian(x) do z
+      factors = Zygote.ignore_derivatives(draw)
+      w .* z.^2 .* factors
+    end
+    return sum(J)
+  end
+
+  Random.seed!(rng, 2)
+  expected = sum(2 .* x .* draw())
+  expected_next = collect(rand(rng, 4))
+
+  Random.seed!(rng, 2)
+  @test only(gradient(loss, 3f0)) ≈ expected
   @test collect(rand(rng, 4)) == expected_next
 end
