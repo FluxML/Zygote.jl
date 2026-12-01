@@ -17,6 +17,9 @@ import Distributed: pmap, CachingPool, workers
 
 export withgradient, gradient, withjacobian, jacobian, hessian, diaghessian, pullback, pushforward, @code_adjoint
 export rrule_via_ad
+@static if VERSION >= v"1.11.0-DEV.469"
+  eval(Meta.parse("public jvp, vjp"))
+end
 
 const Numeric{T<:Number} = Union{T, AbstractArray{<:T}}
 
