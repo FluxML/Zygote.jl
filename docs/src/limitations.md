@@ -189,4 +189,8 @@ The issue tracker has a label for [second order](https://github.com/FluxML/Zygot
 
 Often using a different AD system over Zygote is a better solution.
 This is what [`hessian`](@ref) does, using ForwardDiff over Zygote, but other combinations are possible.
-(Note that rules defined here mean that Zygote over ForwardDiff is translated to ForwardDiff over ForwardDiff.)
+For a gradient computed inside a function that is differentiated again, such as a gradient penalty in a loss,
+replacing `gradient` with [`Zygote.nested_gradient`](@ref) makes Zygote use ForwardDiff over Zygote for the outer derivative.
+(Note that rules defined here translate Zygote over `ForwardDiff.gradient` or `ForwardDiff.derivative` of a closure
+into ForwardDiff over Zygote, so that gradients reach the variables the closure captures,
+and Zygote over other uses of ForwardDiff into ForwardDiff over ForwardDiff.)

@@ -122,6 +122,5 @@ using ForwardDiff
   x = [0.1]
   y = rand(5)
   @test ForwardDiff.gradient(y->gradf1218(x,y), y) == ones(5)
-  # this returns (nothing,) -- now prints a warning
-  @test_broken Zygote.gradient(y->gradf1218(x,y), y) == ones(5)
+  @test Zygote.gradient(y->gradf1218(x,y), y)[1] ≈ ones(5)
 end

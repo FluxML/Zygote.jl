@@ -13,6 +13,15 @@ Zygote.jacobian
 Zygote.hessian
 Zygote.hessian_reverse
 Zygote.diaghessian
+Zygote.hvp
+```
+
+To differentiate a function that itself computes a gradient, such as a loss with a gradient penalty,
+compute the inner gradient with `nested_gradient`, which Zygote differentiates by forward over reverse mode.
+
+```@docs
+Zygote.nested_gradient
+Zygote.nested_withgradient
 ```
 
 Zygote also provides a set of helpful utilities. These are all "user-level" tools –
