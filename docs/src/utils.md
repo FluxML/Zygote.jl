@@ -15,6 +15,14 @@ Zygote.hessian_reverse
 Zygote.diaghessian
 ```
 
+Jacobian-vector and vector-Jacobian products can be used in a loss, such as a Jacobian penalty,
+that is differentiated again: Zygote differentiates them by forward over reverse mode.
+
+```@docs
+Zygote.jvp
+Zygote.vjp
+```
+
 Zygote also provides a set of helpful utilities. These are all "user-level" tools –
 in other words you could have written them easily yourself, but they live in
 Zygote for convenience.

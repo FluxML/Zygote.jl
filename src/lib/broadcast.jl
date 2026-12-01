@@ -75,6 +75,17 @@ unbroadcast(x::Tuple{<:Any}, x̄::Nothing) = nothing
 
 unbroadcast(x::AbstractArray, x̄::Nothing) = nothing
 
+# A lazy `Broadcasted` operand of an outer broadcast, as ChainRules' rules for `x .+ t` or
+# `x .* t` with a tuple `t` return (#1755): reduced to its axes, as for an array of that size.
+function unbroadcast(x::Broadcasted, maybethunked_x̄)
+  x̄ = unthunk_tangent(maybethunked_x̄)
+  sz = map(length, axes(x))
+  size(x̄) == sz && return x̄
+  dims = ntuple(d -> get(sz, d, 1) == 1 ? d : ndims(x̄) + 1, ndims(x̄))
+  return reshape(accum_sum(x̄; dims = dims), sz)
+end
+unbroadcast(x::Broadcasted, x̄::Nothing) = nothing
+
 # A scalar operand's cotangent is a reduction over the whole broadcast (a device-to-host
 # copy on GPU) that is often unused, as for the literal in `x .+ 1f-5`, so defer it.
 lazy_cotangent(x::Number, dx) = _deferred_cotangent(dx, false)
@@ -90,6 +101,8 @@ lazy_cotangent(x::AbstractArray, Δ, dx) = _deferred_cotangent(dx, length(x) != 
 function _deferred_cotangent(dx::D, now::Bool) where {D}
   T = Base.promote_op(dx)
   T === Union{} && return dx()
+  # A thunk of `nothing` would get past the `nothing` checks of `@adjoint` pullbacks (#1779).
+  T === Nothing && return nothing
   d = Deferred{T}(dx, 1)
   now && d()
   return Thunk(d)
