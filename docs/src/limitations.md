@@ -189,4 +189,5 @@ The issue tracker has a label for [second order](https://github.com/FluxML/Zygot
 
 Often using a different AD system over Zygote is a better solution.
 This is what [`hessian`](@ref) does, using ForwardDiff over Zygote, but other combinations are possible.
+Likewise, Zygote differentiates [`Zygote.jvp`](@ref) and [`Zygote.vjp`](@ref) by ForwardDiff over Zygote.
 (Note that rules defined here mean that Zygote over ForwardDiff is translated to ForwardDiff over ForwardDiff.)

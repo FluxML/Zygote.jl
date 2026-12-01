@@ -170,3 +170,159 @@ function _pullback(cx::AContext, ::typeof(ForwardDiff.hessian), f::F, x) where F
   return res, back ∘ unthunk_tangent
 end
 
+## Jacobian-vector and vector-Jacobian products, differentiated by forward over reverse
+
+struct FwdRevTag{F} end
+
+# Tag on `f` and on the types of arguments and tangents, so that nested sweeps get distinct tags
+_fwdrev_valtype(x::Real) = typeof(x)
+_fwdrev_valtype(x::AbstractArray{<:Real}) = eltype(x)
+_fwdrev_valtype(x::Union{AbstractArray,Tuple,NamedTuple}) = mapreduce(_fwdrev_valtype, promote_type, x; init = Bool)
+_fwdrev_valtype(x) = Bool
+
+_fwdrev_tag(f, x, v) = typeof(ForwardDiff.Tag(FwdRevTag{typeof(f)}(), _fwdrev_valtype((x, v))))
+
+# `hessian` and `forwarddiff` seed untagged duals: outside a sweep that starts at them, inside any other
+_has_untagged_dual(::Type) = false
+_has_untagged_dual(::Type{<:Dual{T,V}}) where {T,V} = T === Nothing || _has_untagged_dual(V)
+ForwardDiff.:≺(::Type{Nothing}, ::Type{ForwardDiff.Tag{FwdRevTag{F},V}}) where {F,V} = _has_untagged_dual(V)
+ForwardDiff.:≺(::Type{ForwardDiff.Tag{FwdRevTag{F},V}}, ::Type{Nothing}) where {F,V} = !_has_untagged_dual(V)
+
+# `x + ε v`
+_dualize(::Type, x, ::Union{Nothing,AbstractZero}) = x
+function _dualize(::Type{T}, x::Real, v::Real) where {T}
+  V = _dual_valtype(x, v)
+  return Dual{T,V,1}(convert(V, x), ForwardDiff.Partials{1,V}((convert(V, v),)))
+end
+_dualize(::Type{T}, x::AbstractArray{<:Real}, v::AbstractArray) where {T} =
+  broadcast((xi, vi) -> _dualize(T, xi, vi), x, v)
+_dualize(::Type{T}, x::Union{AbstractArray,Tuple,NamedTuple}, v::Union{AbstractArray,Tuple,NamedTuple}) where {T} =
+  map((xi, vi) -> _dualize(T, xi, vi), x, v)
+_dualize(::Type, x, v) =
+  throw(ArgumentError("cannot seed ForwardDiff.Dual numbers into $(typeof(x)) along $(typeof(v))"))
+
+# keep the primal precision, unless the tangent is itself a Dual of an outer sweep
+_dual_valtype(x::Real, ::Real) = typeof(float(x))
+_dual_valtype(x::Real, v::Dual) = promote_type(typeof(float(x)), typeof(v))
+
+_fwdrev_map(g, x::Real) = g(x)
+_fwdrev_map(g, x::AbstractArray{<:Real}) = broadcast(g, x)
+_fwdrev_map(g, x::Union{AbstractArray,Tuple,NamedTuple}) = map(xi -> _fwdrev_map(g, xi), x)
+_fwdrev_map(g, x::Base.RefValue) = Ref(_fwdrev_map(g, x[]))
+_fwdrev_map(g, ::Union{Nothing,AbstractZero}) = nothing
+_fwdrev_map(g, x) = throw(ArgumentError("cannot extract ForwardDiff values or partials from $(typeof(x))"))
+
+_fwdrev_partial(::Type{T}, x) where {T} = _fwdrev_map(d -> ForwardDiff.partials(T, d, 1), x)
+_fwdrev_value(::Type{T}, x) where {T} = _fwdrev_map(d -> ForwardDiff.value(T, d), x)
+
+# `f` runs again in the pullback: give it the same random numbers as in the forward pass
+function _replay_rng(f, rng::AbstractRNG)
+  current = copy(Random.default_rng())
+  copy!(Random.default_rng(), rng)
+  try
+    return f()
+  finally
+    copy!(Random.default_rng(), current)
+  end
+end
+
+"""
+    jvp(f, x, v)
+
+Jacobian-vector product `J * v`, the derivative of `f` at `x` along `v`,
+from one evaluation of `f` on `ForwardDiff.Dual` numbers.
+
+Zygote differentiates it by forward over reverse mode, with respect to `x`, `v`, and what `f` closes over,
+such as the weights of a model. For a cotangent `w` of `J * v`, the Zygote pullback of `f` at the dual numbers,
+seeded with `w`, gives `J' * w` for `v`, and its derivative along `v` for `x` and `f`.
+This pullback is built in the forward pass, so `f` is not evaluated again.
+
+`x` and `v` may be real numbers, arrays of them, or tuples and named tuples of these,
+and `f` must accept `ForwardDiff.Dual` numbers in place of those in `x`.
+Within implicit `Params`, `jvp` cannot be differentiated.
+
+See also [`vjp`](@ref Zygote.vjp).
+
+```jldoctest; setup=:(using Zygote)
+julia> f(w, x) = w .* x .^ 2;
+
+julia> Zygote.jvp(x -> f([1.0, 3.0], x), [1.0, 2.0], [1.0, 1.0])
+2-element Vector{Float64}:
+  2.0
+ 12.0
+
+julia> Zygote.gradient(w -> sum(abs2, Zygote.jvp(x -> f(w, x), [1.0, 2.0], [1.0, 1.0])), [1.0, 3.0])
+([8.0, 96.0],)
+```
+"""
+function jvp(f, x, v)
+  T = _fwdrev_tag(f, x, v)
+  return _fwdrev_partial(T, f(_dualize(T, x, v)))
+end
+
+function _pullback(::Context{false}, ::typeof(jvp), f, x, v)
+  T = _fwdrev_tag(f, x, v)
+  y, back = _pullback(Context(), f, _dualize(T, x, v))
+  function jvp_pullback(Δ)
+    w = unthunk_tangent(Δ)
+    w === nothing && return nothing
+    ∂f, ∂x = something(unthunk_tangent(back(w)), (nothing, nothing))
+    return (nothing, _fwdrev_partial(T, ∂f), _fwdrev_partial(T, ∂x), _fwdrev_value(T, ∂x))
+  end
+  return _fwdrev_partial(T, y), jvp_pullback
+end
+
+# The sweep would miss the gradients of `Params` that `f` uses
+_pullback(::Context{true}, ::typeof(jvp), f, x, v) =
+  error("`Zygote.jvp` cannot be differentiated within implicit `Params`, use explicit gradients instead")
+
+"""
+    vjp(f, x, u)
+
+Vector-Jacobian product `J' * u`, the same as `only(pullback(f, x)[2](u))`,
+projected like [`gradient`](@ref Zygote.gradient).
+
+Zygote differentiates it by forward over reverse mode, with respect to `x`, `u`, and what `f` closes over,
+such as the weights of a model, instead of differentiating its own pullbacks. For a cotangent `v` of `J' * u`,
+the Zygote pullback of `f` at `x + ε v` in `ForwardDiff.Dual` numbers, seeded with `u`, gives
+the derivative of `J' * u` along `v` for `x` and `f`, and `J * v` for `u` from the output of `f`.
+
+`x` and `v` may be real numbers, arrays of them, or tuples and named tuples of these,
+and `f` must accept `ForwardDiff.Dual` numbers in place of those in `x`.
+`f` runs again in the backward pass, starting from the same state of `Random.default_rng()`,
+so that random draws such as a dropout mask are repeated. Other random number generators are not reset.
+Within implicit `Params` this falls back to reverse over reverse.
+
+See also [`jvp`](@ref Zygote.jvp).
+
+```jldoctest; setup=:(using Zygote)
+julia> f(w, x) = w .* x .^ 2;
+
+julia> Zygote.vjp(x -> f([1.0, 3.0], x), [1.0, 2.0], [1.0, 1.0])
+2-element Vector{Float64}:
+  2.0
+ 12.0
+
+julia> Zygote.gradient(w -> sum(abs2, Zygote.vjp(x -> f(w, x), [1.0, 2.0], [1.0, 1.0])), [1.0, 3.0])
+([8.0, 96.0],)
+```
+"""
+function vjp(f, x, u)
+  _, back = pullback(f, x)
+  return only(_project_all((x,), back(u)))
+end
+
+function _pullback(::Context{false}, ::typeof(vjp), f, x, u)
+  rng = copy(Random.default_rng())
+  function vjp_pullback(Δ)
+    v = unthunk_tangent(Δ)
+    v === nothing && return nothing
+    return _replay_rng(rng) do
+      T = _fwdrev_tag(f, x, v)
+      y, back = _pullback(Context(), f, _dualize(T, x, v))
+      ∂f, ∂x = something(unthunk_tangent(back(u)), (nothing, nothing))
+      (nothing, _fwdrev_partial(T, ∂f), _fwdrev_partial(T, ∂x), _fwdrev_partial(T, y))
+    end
+  end
+  return vjp(f, x, u), vjp_pullback
+end

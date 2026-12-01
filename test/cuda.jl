@@ -686,3 +686,18 @@ end
   @test gA isa CuSparseMatrixCSC{Float32}
   @test collect(gA.nzVal) ≈ gradient(A -> sum(abs2, A + B), A)[1].nzval
 end
+
+@testset "jvp and vjp" begin
+  mlp(m, x) = m.W2 * tanh.(m.W1 * x .+ m.b1) .+ m.b2
+  m = (W1 = randn(Float32, 3, 2), b1 = randn(Float32, 3), W2 = randn(Float32, 2, 3), b2 = randn(Float32, 2))
+  x, v = randn(Float32, 2, 4), randn(Float32, 2, 4)
+  @testset "$op" for op in (Zygote.jvp, Zygote.vjp)
+    pen(m, x, v) = sum(abs2, op(z -> mlp(m, z), x, v))
+    gm, gx, gv = gradient(pen, m, x, v)
+    gm_gpu, gx_gpu, gv_gpu = gradient(pen, map(cu, m), cu(x), cu(v))
+    @test gx_gpu isa CuArray{Float32}
+    @test collect(gx_gpu) ≈ gx
+    @test collect(gv_gpu) ≈ gv
+    @test collect(gm_gpu.W1) ≈ gm.W1
+  end
+end

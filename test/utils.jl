@@ -125,3 +125,52 @@ using ForwardDiff
   # this returns (nothing,) -- now prints a warning
   @test_broken Zygote.gradient(y->gradf1218(x,y), y) == ones(5)
 end
+
+using FiniteDifferences: central_fdm, grad, to_vec
+using Random
+using Zygote: jvp, vjp
+
+@testset "jvp and vjp" begin
+  fdgrad(f, args...) = grad(central_fdm(5, 1), f, args...)
+  flat(g) = first(to_vec(g))
+  mlp(m, x) = m.W2 * tanh.(m.W1 * x .+ m.b1) .+ m.b2
+  Random.seed!(0)
+  m = (W1 = randn(3, 2), b1 = randn(3), W2 = randn(2, 3), b2 = randn(2))
+  x, v, u = randn(2, 4), randn(2, 4), randn(2, 4)
+  jvp_ref(m, x, v) = ForwardDiff.derivative(t -> mlp(m, x .+ t .* v), 0.0)
+  vjp_ref(m, x, u) = reshape(ForwardDiff.jacobian(z -> mlp(m, z), x)' * vec(u), size(x))
+
+  @test jvp(z -> mlp(m, z), x, v) ≈ jvp_ref(m, x, v)
+  @test vjp(z -> mlp(m, z), x, u) ≈ vjp_ref(m, x, u)
+  for (op, ref) in ((jvp, jvp_ref), (vjp, vjp_ref))
+    pen(m, x, v) = sum(abs2, op(z -> mlp(m, z), x, v))
+    pen_ref(m, x, v) = sum(abs2, ref(m, x, v))
+    @test flat(gradient(pen, m, x, v)) ≈ flat(fdgrad(pen_ref, m, x, v)) rtol = 1e-6
+  end
+
+  # tuples, a scalar, and a cotangent that is partly `nothing`
+  f(xs) = (xs[1] * sum(xs[2]), sin.(xs[2]))
+  xs, vs = (2.0, [1.0, 2.0]), (0.5, [1.0, -1.0])
+  pen_jvp(a, b) = (y = jvp(f, (a, b), vs); y[1]^2 + sum(y[2]))
+  pen_jvp_ref(a, b) = (y = ForwardDiff.derivative(t -> [f((a + t * vs[1], b .+ t .* vs[2]))...;], 0.0); y[1]^2 + sum(y[2:3]))
+  @test flat(gradient(pen_jvp, xs...)) ≈ flat(fdgrad(pen_jvp_ref, xs...)) rtol = 1e-6
+  pen_vjp(a, b) = sum(abs2, vjp(f, (a, b), (1.5, nothing))[2])
+  @test flat(gradient(pen_vjp, xs...)) ≈ flat(fdgrad(pen_vjp, xs...)) rtol = 1e-6
+
+  # third order: within `hessian`, and nested
+  w, x3 = [0.3, -0.2, 0.5], [0.1, 0.2, 0.3]
+  g(z) = sin.(z) .* sum(z)
+  h1(x) = sum(abs2, vjp(g, x, w))
+  @test hessian(h1, x3) ≈ ForwardDiff.hessian(x -> sum(abs2, ForwardDiff.jacobian(g, x)' * w), x3)
+  h2(x) = sum(abs2, jvp(y -> vjp(g, y, w), x, w))
+  @test gradient(h2, x3)[1] ≈ fdgrad(h2, x3)[1] rtol = 1e-6
+
+  # the backward pass of `vjp` sees the same dropout mask
+  Random.seed!(1); mask = rand(3, 4) .> 0.5
+  pen_drop(drop) = m -> sum(abs2, vjp(z -> m.W2 * drop(tanh.(m.W1 * z)), x, u))
+  ref = gradient(pen_drop(h -> h .* mask), m)[1]
+  Random.seed!(1)
+  @test flat(gradient(pen_drop(h -> h .* (rand(size(h)...) .> 0.5)), m)[1]) ≈ flat(ref)
+
+  @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
+end
