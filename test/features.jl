@@ -1,4 +1,5 @@
 using Zygote, Test, LinearAlgebra
+import Random
 using Zygote: Params, gradient, forwarddiff
 using FillArrays: Fill
 using Zygote.IRTools: IR, argument!, xcall, return!
@@ -17,6 +18,32 @@ using Zygote.IRTools: IR, argument!, xcall, return!
             @test y_cp == y_ref
             @test pb_cp(setup.dy) == (nothing, pb_ref(setup.dy)...)
         end
+    end
+
+    @testset "checkpointed random draws" begin
+        x = collect(1.0:16.0)
+        loss(x) = sum(abs2, x .* (rand(length(x)) .> 0.5))
+
+        Random.seed!(1)
+        y, back = pullback(loss, x)
+        dx = only(back(1.0))
+        between, after = rand(), rand()
+
+        Random.seed!(1)
+        y_cp, back_cp = pullback(Zygote.checkpointed, loss, x)
+        @test y_cp == y
+        @test rand() == between
+        @test last(back_cp(1.0)) == dx
+        @test last(back_cp(1.0)) == dx
+        @test rand() == after
+    end
+
+    @testset "higher-order checkpointed random draws" begin
+        cubic(x) = Zygote.checkpointed(y -> rand() * y^3, x)
+        Random.seed!(1)
+        expected = 12 * rand()
+        Random.seed!(1)
+        @test only(gradient(x -> only(gradient(cubic, x)), 2.0)) ≈ expected
     end
 
     mutable struct CountCalls

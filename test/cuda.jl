@@ -5,10 +5,33 @@ using CUDA.CUSPARSE: CuSparseMatrixCSC
 using FillArrays: Fill
 using ChainRulesCore: ChainRulesCore, ProjectTo, NoTangent, unthunk
 using Zygote: Grads
-using Random: randn!
+using Random: Random, randn!
 import FiniteDifferences
 
 CUDA.allowscalar(false)
+
+@testset "checkpointed CUDA random draws" begin
+  x = cu(collect(1f0:16f0))
+  rng = CUDA.default_rng()
+  function loss(x)
+    mask = Zygote.ignore_derivatives() do
+      rand(CUDA.default_rng(), Float32, size(x)) .> 0.5f0
+    end
+    return sum(abs2, x .* mask)
+  end
+
+  Random.seed!(rng, 1)
+  y, back = pullback(loss, x)
+  dx = collect(only(back(1f0)))
+  between, after = collect(rand(rng, 4)), collect(rand(rng, 4))
+
+  Random.seed!(rng, 1)
+  y_cp, back_cp = pullback(Zygote.checkpointed, loss, x)
+  @test y_cp == y
+  @test collect(rand(rng, 4)) == between
+  @test collect(last(back_cp(1f0))) == dx
+  @test collect(rand(rng, 4)) == after
+end
 
 function gradcheck_gpu(f, xs...)
     grad_zygote = gradient(f, xs...)
