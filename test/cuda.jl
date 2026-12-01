@@ -686,3 +686,16 @@ end
   @test gA isa CuSparseMatrixCSC{Float32}
   @test collect(gA.nzVal) ≈ gradient(A -> sum(abs2, A + B), A)[1].nzval
 end
+
+@testset "nested_gradient" begin
+  mlp(m, x) = m.W2 * tanh.(m.W1 * x .+ m.b1) .+ m.b2
+  m = (W1 = randn(Float32, 3, 2), b1 = randn(Float32, 3), W2 = randn(Float32, 1, 3), b2 = randn(Float32, 1))
+  x = randn(Float32, 2, 4)
+  pen(m, x) = sum(abs2, only(Zygote.nested_gradient(z -> sum(mlp(m, z)), x)))
+  gm, gx = gradient(pen, m, x)
+  gm_gpu, gx_gpu = gradient(pen, map(cu, m), cu(x))
+  @test gx_gpu isa CuArray
+  @test collect(gx_gpu) ≈ gx
+  @test collect(gm_gpu.W1) ≈ gm.W1
+  @test collect(gm_gpu.W2) ≈ gm.W2
+end
