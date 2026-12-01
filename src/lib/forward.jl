@@ -271,18 +271,6 @@ _fwdrev_child(x, i::Int) = x isa Tuple && i <= length(x) ? x[i] : nothing
 _fwdrev_partial(::Type{T}, x, dx, mut = nothing) where {T} = _fwdrev_map(d -> _fwdrev_partial1(T, d), mut, x, dx)
 _fwdrev_value(::Type{T}, dx) where {T} = _fwdrev_map(d -> _fwdrev_value1(T, d), nothing, nothing, dx)
 
-# `f` runs again in a sweep: give it the random numbers of the forward pass
-_replay_rng(f, ::Nothing) = f()
-function _replay_rng(f, rng::AbstractRNG)
-  current = copy(Random.default_rng())
-  copy!(Random.default_rng(), rng)
-  try
-    return f()
-  finally
-    copy!(Random.default_rng(), current)
-  end
-end
-
 # Random numbers with the element type of a sweep's duals, such as a dropout mask drawn like its input:
 # the same numbers as for the values, so that a sweep sees those of the forward pass
 const FwdRevDual = Dual{<:ForwardDiff.Tag{<:FwdRevTag}}
@@ -361,9 +349,9 @@ the derivative of `J' * u` along `v` for `x` and `f`, and `J * v` for `u` from t
 
 `x` and `u` may be real numbers, arrays of them, or tuples and named tuples of these,
 and `f` must accept `ForwardDiff.Dual` numbers in place of those in `x`.
-`f` runs again in the backward pass, starting from the same state of `Random.default_rng()`,
-so that its random numbers, such as a dropout mask, are the same.
-Other random number generators, such as `CUDA.default_rng()` on GPU, are not reset.
+`f` runs again in the backward pass, replaying draws from `Random.default_rng()` and,
+when CUDA is loaded and functional, `CUDA.default_rng()` on the active device.
+See [`checkpointed`](@ref) for the scope of RNG replay.
 Within implicit `Params` this falls back to reverse over reverse mode.
 It cannot be differentiated by reverse over reverse mode, as in [`hessian_reverse`](@ref Zygote.hessian_reverse).
 
@@ -387,11 +375,11 @@ function vjp(f, x, u)
 end
 
 function _pullback(cx::Context{false}, ::typeof(vjp), f, x, u)
-  rng = copy(Random.default_rng())
+  rng_state = _checkpoint_rng_state()
   function vjp_pullback(Δ)
     v = unthunk_tangent(Δ)
     v === nothing && return nothing
-    return _replay_rng(rng) do
+    return _with_checkpoint_rng(rng_state) do
       T = _fwdrev_tag(f, x, v, u)
       icx = Context()
       y, back = _pullback(icx, f, _dualize(T, x, v))

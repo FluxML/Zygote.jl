@@ -724,3 +724,28 @@ end
     @test collect(gm_gpu.W1) ≈ gm.W1
   end
 end
+
+@testset "CUDA dropout in jvp and vjp" begin
+  x = cu(ones(Float32, 32))
+  rng = CUDA.default_rng()
+
+  function drop(x)
+    keep = Zygote.ignore_derivatives() do
+      Random.rand!(CUDA.default_rng(), similar(x)) .> 0.5f0
+    end
+    return x .* keep
+  end
+
+  Random.seed!(rng, 2)
+  expected = collect(drop(x))
+  expected_next = collect(rand(rng, 4))
+
+  Random.seed!(rng, 2)
+  @test collect(Zygote.jvp(drop, x, x)) == expected
+
+  Random.seed!(rng, 2)
+  y, back = pullback(w -> Zygote.vjp(z -> drop(w .* z), x, x), 1f0)
+  @test collect(y) == expected
+  @test back(y) == (sum(abs2, expected),)
+  @test collect(rand(rng, 4)) == expected_next
+end

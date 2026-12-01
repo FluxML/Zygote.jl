@@ -3,7 +3,7 @@ module ZygoteCUDAExt
 using CUDA: CUDA, CuArray
 using CUDA.CUSPARSE: CuSparseMatrixCSC
 using ChainRulesCore: ChainRulesCore, ProjectTo, project_type
-import Zygote
+import Random, Zygote
 
 function Zygote._checkpoint_cuda_rng_state(::Val{:CUDA})
     CUDA.functional() || return nothing
@@ -21,6 +21,11 @@ function Zygote._with_checkpoint_cuda_rng(f, state::NamedTuple{(:seed, :counter)
     finally
         rng.seed, rng.counter = current
     end
+end
+
+# Route dual draws through the same CUDA kernel as draws of the underlying floats.
+function Random.rand!(rng::CUDA.RNG, A::CuArray{D}) where {D<:Zygote.FwdRevDual}
+    return Random.rand!(rng, A, Random.SamplerType{D}())
 end
 
 # Projection onto the sparsity pattern of a `CuSparseMatrixCSC`, mirroring
