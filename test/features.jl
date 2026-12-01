@@ -1105,6 +1105,13 @@ end
 
   # nested AD evaluates them eagerly
   @test gradient(w -> sum(gradient(ŷ -> sum(abs2.(ŷ .- t) .* w), ŷ)[1]), ones(3))[1] ≈ 2 .* (ŷ .- t)
+
+  # not a thunk of `nothing`, which would reach `@adjoint` pullbacks in nested AD (#1779)
+  x, mask = [0.5, -2.0, 3.0], [true, false, true]
+  @test Zygote._pullback(Zygote.Context(), (x, m) -> sum(x .* m), x, mask)[2](1.0)[3] === nothing
+  for f in [y -> sum(abs2, y .* mask), y -> sum(abs2, y .* (y .> 0)), y -> sum(abs2, real.(y .* mask))]
+    @test gradient(x -> sum(abs2, gradient(f, x)[1]), x)[1] ≈ 8 .* mask .* x
+  end
 end
 
 @testset "nested broadcast trees" begin
