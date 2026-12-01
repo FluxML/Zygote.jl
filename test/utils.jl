@@ -212,12 +212,27 @@ end
   @test H == [24.0 16; 16 90]
   @test back_hess([2.0 3; 5 7]) == ((a=44.0, b=[126.0]), [64.0 226.0])
 
+  # a mutable struct, used twice inside `f` and once outside
   mutable struct JacobianScale
     a::Float64
   end
   (s::JacobianScale)(x) = s.a .* x.^3
-  loss(s, x) = s.a + sum(ForwardDiff.jacobian(z -> s(z), x))
-  @test gradient(loss, JacobianScale(4.0), x) == ((a=40.0,), [48.0 72.0])
+  loss(s, x) = s.a + sum(ForwardDiff.jacobian(z -> s(z) .+ s(z), x))
+  @test gradient(loss, JacobianScale(4.0), x) == ((a=79.0,), [96.0 144.0])
+
+  # captured arrays of structs
+  @test gradient((ps, x) -> sum(ForwardDiff.jacobian(z -> ps[1].a .* z.^3, x)), [(a=4.0,)], x)[1] == [(a=39.0,)]
+
+  # ForwardDiff over Zygote over the rule, after it ran with plain cotangents
+  inner(θ) = gradient(W -> sum(θ .* ForwardDiff.jacobian(z -> W * z.^2, [2.0, 3.0])), [1.0 2; 3 4])[1]
+  inner([1.0 2; 3 4])
+  @test ForwardDiff.jacobian(inner, [1.0 2; 3 4]) ≈ Diagonal([4.0, 4, 6, 6])
+
+  # implicit `Params` keep falling back, with a warning
+  W = [1.0 2; 3 4]
+  @test_logs (:warn, r"cannot track gradients") match_mode=:any begin
+    @test gradient(() -> sum(ForwardDiff.jacobian(z -> W * z.^2, [2.0, 3.0])), Params([W]))[W] === nothing
+  end
 
   random_jac(a, x) = ForwardDiff.jacobian(z -> rand() .* a .* z.^2, x)
   J, back_random = pullback(random_jac, 4.0, x)
