@@ -118,7 +118,7 @@ function forward_stacks!(adj, F)
     end
   end
   rec = push!(pr, xtuple(recs...))
-  rec = length(pr.blocks) == 1 ? push!(pr, Expr(:call, Pullback{F}, rec)) :
+  rec = length(pr.blocks) == 1 ? push!(pr, xcall(Zygote, :bounded_pullback, F, rec)) :
         typed ? rec : push!(pr, xcall(Zygote, :branchy_pullback, F, rec, Val(loopy)))
   ret = xtuple(pr.blocks[end].branches[end].args[1], rec)
   ret = push!(pr, ret)

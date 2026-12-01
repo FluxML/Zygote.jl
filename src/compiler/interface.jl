@@ -65,6 +65,25 @@ end
   return S <: Slot ? :($S(x)) : :x
 end
 
+# Records of straight-line code nest the pullback types of their callees. At second order these
+# grow to 10⁵ type nodes, whose inference takes most of the compile time (#1784). Past the
+# budget, the record goes untyped, for dynamic dispatch in the backward pass.
+const MAX_PULLBACK_NODES = 10_000
+
+@generated function bounded_pullback(::Type{F}, t::T) where {F,T}
+  P = typenodes(T) <= MAX_PULLBACK_NODES ? Pullback{F,T} : Pullback{F,Any}
+  return :($P(t))
+end
+
+# Nested AD would otherwise transform these for the signature of every pullback it differentiates.
+_record_cotangent(::Nothing) = nothing
+_record_cotangent(Δ) = Δ.t
+
+_pullback(::AContext, ::typeof(bounded_pullback), F, t) =
+  bounded_pullback(F, t), Δ -> (nothing, nothing, _record_cotangent(Δ))
+_pullback(::AContext, ::typeof(branchy_pullback), F, t, loopy) =
+  branchy_pullback(F, t, loopy), Δ -> (nothing, nothing, _record_cotangent(Δ), nothing)
+
 typed_pullback(j::Pullback{S}) where S = Pullback{S}(map(unstack, j.t))
 
 needs_typed_pullback(::Type{<:Pullback{S,T}}) where {S,T} =

@@ -81,6 +81,19 @@ big = (ntuple(_ -> 1, Zygote.MAX_BRANCHY_PULLBACK_NODES),)
 @test Zygote.branchy_pullback(Tuple{typeof(sin)}, big, Val(false)) isa Zygote.Pullback{Tuple{typeof(sin)}, Any}
 @test Zygote.branchy_pullback(Tuple{typeof(sin)}, big, Val(true)) isa Zygote.Pullback{Tuple{typeof(sin)}, Tuple}
 
+# #1784: so are those of straight-line code, with a larger budget
+@test Zygote.bounded_pullback(Tuple{typeof(sin)}, (1, 2.0)) isa Zygote.Pullback{Tuple{typeof(sin)}, Tuple{Int,Float64}}
+@test Zygote.bounded_pullback(Tuple{typeof(sin)}, (ntuple(_ -> 1, Zygote.MAX_PULLBACK_NODES),)) isa Zygote.Pullback{Tuple{typeof(sin)}, Any}
+straight(x, y) = sin(x) * cos(y) + x * y
+_, sback = Zygote._pullback(Context(), straight, 0.5, 2.0)
+@test Zygote.Pullback{typeof(sback).parameters[1], Any}(sback.t)(1.0) == sback(1.0)
+@test gradient(x -> gradient(straight, x, 2.0)[1], 0.5)[1] ≈ -sin(0.5) * cos(2.0)
+
+# #1784: in explicit mode, a function of types alone is a constant
+n, cback = Zygote._pullback(Context(), fieldcount, ComplexF64)
+@test n == 2 && cback(1) === nothing
+@test Zygote._pullback(Context{true}(nothing), fieldcount, ComplexF64)[2] isa Zygote.Pullback
+
 # #1754: code without loops records the values of its branches without stacks, typed on all paths
 @test !any(T -> T <: Vector, fieldtypes(fieldtype(typeof(back), :t)))
 @test_inferred back(1.0)
