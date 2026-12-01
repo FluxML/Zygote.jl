@@ -348,7 +348,9 @@ end
 
 using Base: tail
 
-@_adjoint_keepthunks tuple(xs...) = xs, identity
+# The thunks of the elements are kept, but a thunk for the whole tuple, such as ChainRules'
+# rules for `x .* (1, 2)` give, has to be unthunked into one (#1755).
+@_adjoint_keepthunks tuple(xs...) = xs, _unthunk_whole
 
 @generated onehot_tuple(::Val{N}, ::Val{i}, Δ) where {N,i} =
   Expr(:tuple, [j == i ? :Δ : :nothing for j in 1:N]...)
