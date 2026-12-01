@@ -891,6 +891,13 @@ end
   @test Zygote.unapply((Zygote.SplatArray((Base.OneTo(2), Base.OneTo(2)), 4), nothing), Any[1, 2, 3, 4, 5]) == ([1 3; 2 4], 5)
   @test Zygote.unapply((Zygote.SplatArray((Base.OneTo(2),), 2), (nothing, nothing)), Tuple(1:50)) == ([1, 2], (3, 4))
 
+  # the cotangents of numbers are the gradient as they are, with no copy, when all of them are used
+  let dxs = Float32[1, 2, 3]
+    @test Zygote._splat_cotangent(dxs, Float32) === dxs
+    @test Zygote._splat_cotangent(dxs, Nothing) === dxs
+    @test Zygote.unapply((Zygote.SplatArray((Base.OneTo(3),), 3, Float32),), Tuple(dxs))[1] == dxs
+  end
+
   # https://github.com/FluxML/Zygote.jl/issues/1765 : elements that aren't used get zeros
   f1765(a, b, c) = a .* b
   p = [1.0, 2.0, 3.0]
