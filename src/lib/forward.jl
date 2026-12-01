@@ -170,23 +170,27 @@ function _pullback(cx::AContext, ::typeof(ForwardDiff.hessian), f::F, x) where F
   return res, back ∘ unthunk_tangent
 end
 
-## Jacobian-vector and vector-Jacobian products, differentiated by forward over reverse
+
+## Forward over reverse: one ForwardDiff sweep through a Zygote pullback
 
 struct FwdRevTag{F} end
 
-# Tag on `f` and on the types of arguments and tangents, so that nested sweeps get distinct tags
+# Tag on `f` and on the types of what is seeded and contracted, so that nested sweeps get distinct tags
 _fwdrev_valtype(x::Real) = typeof(x)
 _fwdrev_valtype(x::AbstractArray{<:Real}) = eltype(x)
 _fwdrev_valtype(x::Union{AbstractArray,Tuple,NamedTuple}) = mapreduce(_fwdrev_valtype, promote_type, x; init = Bool)
 _fwdrev_valtype(x) = Bool
 
-_fwdrev_tag(f, x, v) = typeof(ForwardDiff.Tag(FwdRevTag{typeof(f)}(), _fwdrev_valtype((x, v))))
+_fwdrev_tag(f, xs...) = typeof(ForwardDiff.Tag(FwdRevTag{typeof(f)}(), _fwdrev_valtype(xs)))
 
-# `hessian` and `forwarddiff` seed untagged duals: outside a sweep that starts at them, inside any other
-_has_untagged_dual(::Type) = false
-_has_untagged_dual(::Type{<:Dual{T,V}}) where {T,V} = T === Nothing || _has_untagged_dual(V)
-ForwardDiff.:≺(::Type{Nothing}, ::Type{ForwardDiff.Tag{FwdRevTag{F},V}}) where {F,V} = _has_untagged_dual(V)
-ForwardDiff.:≺(::Type{ForwardDiff.Tag{FwdRevTag{F},V}}, ::Type{Nothing}) where {F,V} = !_has_untagged_dual(V)
+# `hessian` and `forwarddiff` seed untagged duals: outside a sweep whose `f` or inputs hold them, inside any other
+_has_untagged_dual(T::DataType) = (T <: Dual && T.parameters[1] === Nothing) || any(_has_untagged_dual, T.parameters)
+_has_untagged_dual(T::Union) = _has_untagged_dual(T.a) || _has_untagged_dual(T.b)
+_has_untagged_dual(T::UnionAll) = _has_untagged_dual(Base.unwrap_unionall(T))
+_has_untagged_dual(_) = false
+@generated _untagged_outside(::Type{F}, ::Type{V}) where {F,V} = _has_untagged_dual(F) || _has_untagged_dual(V)
+ForwardDiff.:≺(::Type{Nothing}, ::Type{ForwardDiff.Tag{FwdRevTag{F},V}}) where {F,V} = _untagged_outside(F, V)
+ForwardDiff.:≺(::Type{ForwardDiff.Tag{FwdRevTag{F},V}}, ::Type{Nothing}) where {F,V} = !_untagged_outside(F, V)
 
 # `x + ε v`
 _dualize(::Type, x, ::Union{Nothing,AbstractZero}) = x
@@ -205,17 +209,70 @@ _dualize(::Type, x, v) =
 _dual_valtype(x::Real, ::Real) = typeof(float(x))
 _dual_valtype(x::Real, v::Dual) = promote_type(typeof(float(x)), typeof(v))
 
-_fwdrev_map(g, x::Real) = g(x)
-_fwdrev_map(g, x::AbstractArray{<:Real}) = broadcast(g, x)
-_fwdrev_map(g, x::Union{AbstractArray,Tuple,NamedTuple}) = map(xi -> _fwdrev_map(g, xi), x)
-_fwdrev_map(g, x::Base.RefValue) = Ref(_fwdrev_map(g, x[]))
-_fwdrev_map(g, ::Union{Nothing,AbstractZero}) = nothing
-_fwdrev_map(g, x) = throw(ArgumentError("cannot extract ForwardDiff values or partials from $(typeof(x))"))
+# The partial along `T` of a number, or its value, also through the duals of a sweep that wraps this one
+_fwdrev_partial1(::Type{T}, d::Dual{T}) where {T} = ForwardDiff.partials(d, 1)
+_fwdrev_partial1(::Type{T}, d::Dual{S}) where {T,S} =
+  ForwardDiff.:≺(T, S) ? _fwdrev_through(x -> _fwdrev_partial1(T, x), d) : ForwardDiff.partials(T, d, 1)
+_fwdrev_partial1(::Type{T}, x) where {T} = ForwardDiff.partials(T, x, 1)
+_fwdrev_value1(::Type{T}, d::Dual{T}) where {T} = ForwardDiff.value(d)
+_fwdrev_value1(::Type{T}, d::Dual{S}) where {T,S} = ForwardDiff.:≺(T, S) ? _fwdrev_through(x -> _fwdrev_value1(T, x), d) : d
+_fwdrev_value1(::Type{T}, x) where {T} = x
+_fwdrev_through(g, d::Dual{S}) where {S} =
+  Dual{S}(g(ForwardDiff.value(d)), ForwardDiff.Partials(map(g, ForwardDiff.partials(d).values)))
 
-_fwdrev_partial(::Type{T}, x) where {T} = _fwdrev_map(d -> ForwardDiff.partials(T, d, 1), x)
-_fwdrev_value(::Type{T}, x) where {T} = _fwdrev_map(d -> ForwardDiff.value(T, d), x)
+# A sweep's context collects the gradient of each mutable object that `f` uses in one Ref, while the tangent
+# may hold copies of its contents. Found by walking the primal along the tangent, each object's partials
+# go to its Ref in the outer context once, when all sweeps have succeeded (`_fwdrev_commit!`).
+struct FwdRevMutables{C<:Context}
+  cx::C
+  inner::IdDict{Any,Any}     # object => its Ref in the sweep's context
+  done::IdDict{Any,Nothing}  # objects done in this sweep
+  partials::IdDict{Any,Any}  # object => partials of its gradient, over all sweeps
+end
+FwdRevMutables(cx::Context) = FwdRevMutables(cx, IdDict{Any,Any}(), IdDict{Any,Nothing}(), IdDict{Any,Any}())
+FwdRevMutables(mut::FwdRevMutables, icx::Context) =
+  FwdRevMutables(mut.cx, something(icx.cache, IdDict{Any,Any}()), IdDict{Any,Nothing}(), mut.partials)
 
-# `f` runs again in the pullback: give it the same random numbers as in the forward pass
+function _fwdrev_commit!(mut::FwdRevMutables)
+  for (x, dx) in mut.partials
+    ref = grad_mut(mut.cx, x)
+    ref[] = accum(ref[], dx)
+  end
+end
+
+# Apply `g` to the numbers in a tangent `dx` of `x`
+_fwdrev_map(g, mut, x, dx::Real) = g(dx)
+_fwdrev_map(g, mut, x, dx::Complex) = complex(g(real(dx)), g(imag(dx)))
+_fwdrev_map(g, mut, x, dx::AbstractArray{<:Number}) = broadcast(d -> _fwdrev_map(g, nothing, nothing, d), dx)
+_fwdrev_map(g, mut, x, dx::AbstractThunk) = _fwdrev_map(g, mut, x, unthunk_tangent(dx))
+_fwdrev_map(g, mut, x, ::Union{Nothing,AbstractZero,Symbol,AbstractString}) = nothing
+function _fwdrev_map(g, mut, x, dx::Union{AbstractArray,Tuple,NamedTuple,RefValue})
+  mut isa FwdRevMutables && ismutable(x) && get(mut.inner, x, nothing) isa RefValue || return _fwdrev_children(g, mut, x, dx)
+  if !haskey(mut.done, x)
+    mut.done[x] = nothing
+    mut.partials[x] = accum(get(mut.partials, x, nothing), _fwdrev_children(g, mut, x, mut.inner[x][]))
+  end
+  return grad_mut(mut.cx, x)
+end
+_fwdrev_map(g, mut, x, dx) = throw(ArgumentError("cannot extract ForwardDiff values or partials from $(typeof(dx))"))
+
+_fwdrev_children(g, mut, x, dx::NamedTuple{K}) where {K} =
+  NamedTuple{K}(map((k, d) -> _fwdrev_map(g, mut, _fwdrev_child(x, k), d), K, values(dx)))
+_fwdrev_children(g, mut, x, dx::Tuple) = ntuple(i -> _fwdrev_map(g, mut, _fwdrev_child(x, i), dx[i]), length(dx))
+_fwdrev_children(g, mut, x, dx::AbstractArray) = x isa AbstractArray && axes(x) == axes(dx) ?
+  map((xi, d) -> _fwdrev_map(g, mut, xi, d), x, dx) : map(d -> _fwdrev_map(g, mut, nothing, d), dx)
+_fwdrev_children(g, mut, x, dx::RefValue) = Ref(_fwdrev_map(g, mut, x isa RefValue ? x[] : nothing, dx[]))
+_fwdrev_children(g, mut, x, dx::AbstractThunk) = _fwdrev_children(g, mut, x, unthunk_tangent(dx))
+_fwdrev_children(g, mut, x, dx) = _fwdrev_map(g, mut, nothing, dx)
+
+_fwdrev_child(x, k::Symbol) = hasfield(typeof(x), k) && isdefined(x, k) ? getfield(x, k) : nothing
+_fwdrev_child(x, i::Int) = x isa Tuple && i <= length(x) ? x[i] : nothing
+
+_fwdrev_partial(::Type{T}, x, dx, mut = nothing) where {T} = _fwdrev_map(d -> _fwdrev_partial1(T, d), mut, x, dx)
+_fwdrev_value(::Type{T}, dx) where {T} = _fwdrev_map(d -> _fwdrev_value1(T, d), nothing, nothing, dx)
+
+# `f` runs again in a sweep: give it the random numbers of the forward pass
+_replay_rng(f, ::Nothing) = f()
 function _replay_rng(f, rng::AbstractRNG)
   current = copy(Random.default_rng())
   copy!(Random.default_rng(), rng)
@@ -225,6 +282,15 @@ function _replay_rng(f, rng::AbstractRNG)
     copy!(Random.default_rng(), current)
   end
 end
+
+# Random numbers with the element type of a sweep's duals, such as a dropout mask drawn like its input:
+# the same numbers as for the values, so that a sweep sees those of the forward pass
+const FwdRevDual = Dual{<:ForwardDiff.Tag{<:FwdRevTag}}
+Random.rand(rng::AbstractRNG, ::Random.SamplerType{D}) where {D<:FwdRevDual} = D(rand(rng, ForwardDiff.valtype(D)))
+Random.rand!(rng::AbstractRNG, A::AbstractArray{D}, ::Random.SamplerType{D}) where {D<:FwdRevDual} =
+  A .= D.(rand!(rng, similar(A, ForwardDiff.valtype(D))))
+
+## Jacobian-vector and vector-Jacobian products, differentiated by forward over reverse
 
 """
     jvp(f, x, v)
@@ -239,7 +305,8 @@ This pullback is built in the forward pass, so `f` is not evaluated again.
 
 `x` and `v` may be real numbers, arrays of them, or tuples and named tuples of these,
 and `f` must accept `ForwardDiff.Dual` numbers in place of those in `x`.
-Within implicit `Params`, `jvp` cannot be differentiated.
+Within implicit `Params`, `jvp` cannot be differentiated, nor can it be by reverse over reverse mode,
+as in [`hessian_reverse`](@ref Zygote.hessian_reverse).
 
 See also [`vjp`](@ref Zygote.vjp).
 
@@ -257,19 +324,24 @@ julia> Zygote.gradient(w -> sum(abs2, Zygote.jvp(x -> f(w, x), [1.0, 2.0], [1.0,
 """
 function jvp(f, x, v)
   T = _fwdrev_tag(f, x, v)
-  return _fwdrev_partial(T, f(_dualize(T, x, v)))
+  return _fwdrev_partial(T, nothing, f(_dualize(T, x, v)))
 end
 
-function _pullback(::Context{false}, ::typeof(jvp), f, x, v)
+function _pullback(cx::Context{false}, ::typeof(jvp), f, x, v)
   T = _fwdrev_tag(f, x, v)
-  y, back = _pullback(Context(), f, _dualize(T, x, v))
+  icx = Context()
+  y, back = _pullback(icx, f, _dualize(T, x, v))
   function jvp_pullback(Δ)
     w = unthunk_tangent(Δ)
     w === nothing && return nothing
-    ∂f, ∂x = something(unthunk_tangent(back(w)), (nothing, nothing))
-    return (nothing, _fwdrev_partial(T, ∂f), _fwdrev_partial(T, ∂x), _fwdrev_value(T, ∂x))
+    ∂f, ∂x = something(back(w), (nothing, nothing))
+    mut = FwdRevMutables(FwdRevMutables(cx), icx)
+    ∂ = (nothing, _fwdrev_partial(T, f, ∂f, mut), _fwdrev_partial(T, x, ∂x, mut), _fwdrev_value(T, ∂x))
+    _fwdrev_commit!(mut)
+    icx.cache = nothing  # a second call starts afresh
+    return ∂
   end
-  return _fwdrev_partial(T, y), jvp_pullback
+  return _fwdrev_partial(T, nothing, y), jvp_pullback
 end
 
 # The sweep would miss the gradients of `Params` that `f` uses
@@ -287,11 +359,13 @@ such as the weights of a model, instead of differentiating its own pullbacks. Fo
 the Zygote pullback of `f` at `x + ε v` in `ForwardDiff.Dual` numbers, seeded with `u`, gives
 the derivative of `J' * u` along `v` for `x` and `f`, and `J * v` for `u` from the output of `f`.
 
-`x` and `v` may be real numbers, arrays of them, or tuples and named tuples of these,
+`x` and `u` may be real numbers, arrays of them, or tuples and named tuples of these,
 and `f` must accept `ForwardDiff.Dual` numbers in place of those in `x`.
 `f` runs again in the backward pass, starting from the same state of `Random.default_rng()`,
-so that random draws such as a dropout mask are repeated. Other random number generators are not reset.
-Within implicit `Params` this falls back to reverse over reverse.
+so that its random numbers, such as a dropout mask, are the same.
+Other random number generators, such as `CUDA.default_rng()` on GPU, are not reset.
+Within implicit `Params` this falls back to reverse over reverse mode.
+It cannot be differentiated by reverse over reverse mode, as in [`hessian_reverse`](@ref Zygote.hessian_reverse).
 
 See also [`jvp`](@ref Zygote.jvp).
 
@@ -312,16 +386,20 @@ function vjp(f, x, u)
   return only(_project_all((x,), back(u)))
 end
 
-function _pullback(::Context{false}, ::typeof(vjp), f, x, u)
+function _pullback(cx::Context{false}, ::typeof(vjp), f, x, u)
   rng = copy(Random.default_rng())
   function vjp_pullback(Δ)
     v = unthunk_tangent(Δ)
     v === nothing && return nothing
     return _replay_rng(rng) do
-      T = _fwdrev_tag(f, x, v)
-      y, back = _pullback(Context(), f, _dualize(T, x, v))
-      ∂f, ∂x = something(unthunk_tangent(back(u)), (nothing, nothing))
-      (nothing, _fwdrev_partial(T, ∂f), _fwdrev_partial(T, ∂x), _fwdrev_partial(T, y))
+      T = _fwdrev_tag(f, x, v, u)
+      icx = Context()
+      y, back = _pullback(icx, f, _dualize(T, x, v))
+      ∂f, ∂x = something(back(u), (nothing, nothing))
+      mut = FwdRevMutables(FwdRevMutables(cx), icx)
+      ∂ = (nothing, _fwdrev_partial(T, f, ∂f, mut), _fwdrev_partial(T, x, ∂x, mut), _fwdrev_partial(T, nothing, y))
+      _fwdrev_commit!(mut)
+      ∂
     end
   end
   return vjp(f, x, u), vjp_pullback

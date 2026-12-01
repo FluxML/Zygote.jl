@@ -165,12 +165,32 @@ using Zygote: jvp, vjp
   h2(x) = sum(abs2, jvp(y -> vjp(g, y, w), x, w))
   @test gradient(h2, x3)[1] ≈ fdgrad(h2, x3)[1] rtol = 1e-6
 
-  # the backward pass of `vjp` sees the same dropout mask
-  Random.seed!(1); mask = rand(3, 4) .> 0.5
-  pen_drop(drop) = m -> sum(abs2, vjp(z -> m.W2 * drop(tanh.(m.W1 * z)), x, u))
-  ref = gradient(pen_drop(h -> h .* mask), m)[1]
+  # `hessian` with respect to what `f` closes over, and to the cotangent of a constant `jvp`
+  gw(a, z) = sin.(a) .* z .^ 2 .+ a .* sum(z)
+  h3(a) = sum(abs2, jvp(z -> gw(a, z), x3, w)) + sum(abs2, a .* jvp(g, x3, w))
+  h3_ref(a) = sum(abs2, ForwardDiff.derivative(t -> gw(a, x3 .+ t .* w), 0.0)) +
+    sum(abs2, a .* ForwardDiff.derivative(t -> g(x3 .+ t .* w), 0.0))
+  @test hessian(h3, w) ≈ ForwardDiff.hessian(h3_ref, w)
+
+  # a mutable struct, used twice inside `f` and once outside
+  mutable struct VJPWeights
+    W::Matrix{Float64}
+  end
+  W0, z2 = [1.0 2; 3 4], x3[1:2]
+  loss(mw) = sum(abs2, vjp(z -> mw.W * sin.(z) .+ mw.W * z, z2, w[1:2])) + sum(mw.W)
+  loss_ref(W) = sum(abs2, (cos.(z2) .+ 1) .* (W' * w[1:2])) + sum(W)
+  @test gradient(loss, VJPWeights(W0))[1].W ≈ ForwardDiff.gradient(loss_ref, W0)
+
+  @test gradient(c -> real(sum(jvp(z -> c .* z .^ 2, x3, w))), 1.0 + 2.0im)[1] ≈ sum(2 .* x3 .* w)
+
+  # a dropout mask drawn like its input, as `NNlib.dropout` does: the same in the backward pass of `vjp`
+  drop(h) = h .* (rand!(similar(h)) .> 0.5)
+  a, z, d = 1.5, randn(10, 10), randn(10, 10)  # enough for bulk random draws
+  Random.seed!(1); mask = rand(10, 10) .> 0.5
   Random.seed!(1)
-  @test flat(gradient(pen_drop(h -> h .* (rand(size(h)...) .> 0.5)), m)[1]) ≈ flat(ref)
+  @test jvp(z -> a .* drop(z), z, d) ≈ a .* mask .* d
+  Random.seed!(1)
+  @test gradient(a -> sum(abs2, vjp(z -> a .* drop(z), z, d)), a)[1] ≈ 2a * sum(abs2, mask .* d)
 
   @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
 end
