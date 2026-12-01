@@ -213,6 +213,24 @@ end
     _, back = Zygote.pullback(x -> (_ -> 1.0).(x), Fill(0.7, N))
     @test back(Fill(y, N)) === (nothing,)
     @test back(z) === (nothing,)
+
+    # Some of the elements have a gradient and others don't: the missing ones become zeros.
+    halfgrad(x) = x
+    Zygote.@adjoint halfgrad(x) = x, d -> d > 0 ? (2 * d,) : nothing
+    _, back = Zygote.pullback(x -> halfgrad.(x), Fill(0.7, N))
+    @test back([1.0, -1.0, 2.0, 0.0])[1] == [2.0, 0.0, 4.0, 0.0]
+    @test back(fill(-1.0, 3))[1] === nothing
+    @test back(fill(1.0, 3))[1] == fill(2.0, 3)
+  end
+
+  # The gradient of the dense cotangents is the array made by the pullbacks, with no further copy.
+  @testset "unary broadcast of a Fill with an array cotangent" begin
+    xf = Fill(0.7f0, 1 << 14)
+    _, back = Zygote.pullback(x -> exp.(x), xf)
+    dy = ones(Float32, length(xf))
+    @test back(dy)[1] == fill(exp(0.7f0), length(xf))
+    back(dy)
+    @test @allocated(back(dy)) < 1.1 * sizeof(dy)
   end
 
   # A new single-argument broadcast rule needs an `AbstractFill` method too, see broadcast.jl.
