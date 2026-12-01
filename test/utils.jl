@@ -1,6 +1,6 @@
 using ForwardDiff
 using LinearAlgebra
-using Zygote: hessian_dual, hessian_reverse
+using Zygote: hessian_dual, hessian_reverse, hvp
 
 @testset "hessian: $hess" for hess in [hessian_dual, hessian_reverse]
   @test hess(x -> x[1]*x[2], randn(2)) ≈ [0 1; 1 0]
@@ -11,6 +11,16 @@ using Zygote: hessian_dual, hessian_reverse
   @test_throws Exception hess(sin, im*pi)
   @test_throws Exception hess(x -> x+im, pi)
   @test_throws Exception hess(identity, randn(2))
+end
+
+@testset "hvp" begin
+  f(x) = sum(abs2, x) * sum(sin, x)
+  x, v = [0.1 0.3; 0.2 0.4], [0.5 -0.5; 1.0 0.0]
+  @test hvp(f, x, v) ≈ reshape(hessian(f, x) * vec(v), size(x))
+  @test hvp(((a, b),) -> a^2 * b, (1.0, 2.0), (1.0, 0.0)) == (4.0, 2.0)
+  @test hvp(p -> p.a^2 * p.b, (a=1.0, b=2.0), (a=1.0, b=0.0)) == (a=4.0, b=2.0)
+  @test hvp(sin, pi / 2, 2.0) ≈ -2.0
+  @test hvp(_ -> 1.0, x, v) === nothing
 end
 
 @testset "diagonal hessian" begin
