@@ -393,6 +393,32 @@ function _pullback(cx::Context{false}, ::typeof(vjp), f, x, u)
   return vjp(f, x, u), vjp_pullback
 end
 
+"""
+    hvp(f, x, v)
+
+Hessian-vector product for a real-valued `f`, computed by one ForwardDiff sweep
+through the Zygote gradient of `f`. Returns `nothing` if the gradient with respect
+to `x` is `nothing`.
+
+`x` and `v` may be real numbers, arrays of them, or tuples and named tuples of these.
+`v` must match the structure of `x`, and `f` must accept `ForwardDiff.Dual` numbers
+in place of those in `x`.
+
+See also [`hessian`](@ref Zygote.hessian).
+
+```jldoctest; setup=:(using Zygote)
+julia> Zygote.hvp(x -> x[1]^2 * x[2], [1.0, 2.0], [1.0, 0.0])
+2-element Vector{Float64}:
+ 4.0
+ 2.0
+```
+"""
+function hvp(f, x, v)
+  T = _fwdrev_tag(f, x, v)
+  xd = _dualize(T, x, v)
+  return _fwdrev_partial(T, nothing, only(gradient(f, xd)))
+end
+
 ## `ForwardDiff.jacobian` and `ForwardDiff.hessian` of a closure, differentiated by forward over reverse
 
 _pullback(cx::Context{false}, op::typeof(ForwardDiff.jacobian), f, x) = _forwarddiff_pullback(cx, op, f, x)

@@ -13,6 +13,7 @@ Zygote.jacobian
 Zygote.hessian
 Zygote.hessian_reverse
 Zygote.diaghessian
+Zygote.hvp
 ```
 
 Jacobian-vector and vector-Jacobian products can be used in a loss, such as a Jacobian penalty,
