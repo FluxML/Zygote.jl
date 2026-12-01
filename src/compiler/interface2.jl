@@ -1,5 +1,10 @@
 ignore_sig(T) = all(T -> T <: Type, T.parameters)
 
+# A function of types alone, such as `fieldcount(T)`, returns a constant. Not so with implicit
+# parameters, which it could read from globals.
+constant_call(ctx, f, args) = ctx <: Context{false} && Base.issingletontype(f) &&
+                              !isempty(args) && all(T -> T <: Type, args)
+
 function edge!(m::IRTools.Meta, edge::Core.MethodInstance)
   m.code.edges === nothing && (m.code.edges = Any[])
   if m.code.edges isa Core.SimpleVector
@@ -27,6 +32,7 @@ function _generate_pullback(ctx, world, f, args...)
   # No ChainRule, going to have to work it out.
   T = Tuple{f,args...}
   ignore_sig(T) && return :(f(args...), Pullback{$T}(()))
+  constant_call(ctx, f, args) && return :(f(args...), Returns(nothing))
 
   g = try
     _generate_pullback_via_decomposition(T, world, :forward)
