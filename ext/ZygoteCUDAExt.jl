@@ -1,8 +1,27 @@
 module ZygoteCUDAExt
 
-using CUDA: CuArray
+using CUDA: CUDA, CuArray
 using CUDA.CUSPARSE: CuSparseMatrixCSC
 using ChainRulesCore: ChainRulesCore, ProjectTo, project_type
+import Zygote
+
+function Zygote._checkpoint_cuda_rng_state(::Val{:CUDA})
+    CUDA.functional() || return nothing
+    rng = CUDA.default_rng()
+    return (; rng.seed, rng.counter)
+end
+
+function Zygote._with_checkpoint_cuda_rng(f, state::NamedTuple{(:seed, :counter)})
+    rng = CUDA.default_rng()
+    # CUDA 5's native RNG and older GPUArrays RNGs do not implement `copy!`.
+    current = (; rng.seed, rng.counter)
+    try
+        rng.seed, rng.counter = state
+        return f()
+    finally
+        rng.seed, rng.counter = current
+    end
+end
 
 # Projection onto the sparsity pattern of a `CuSparseMatrixCSC`, mirroring
 # ChainRulesCore's `ProjectTo(::SparseMatrixCSC)` (which keeps gradients of a
