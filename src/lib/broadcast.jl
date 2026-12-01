@@ -90,6 +90,8 @@ lazy_cotangent(x::AbstractArray, Δ, dx) = _deferred_cotangent(dx, length(x) != 
 function _deferred_cotangent(dx::D, now::Bool) where {D}
   T = Base.promote_op(dx)
   T === Union{} && return dx()
+  # A thunk of `nothing` would get past the `nothing` checks of `@adjoint` pullbacks (#1779).
+  T === Nothing && return nothing
   d = Deferred{T}(dx, 1)
   now && d()
   return Thunk(d)
