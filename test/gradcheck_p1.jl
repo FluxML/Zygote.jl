@@ -62,10 +62,27 @@ end
     @test gradient(x -> real(sum(x .^ -2)), x)[1] ≈ conj.(-2 .* x .^ -3)
 
     z = zeros(T, 3)  # exponents 0 and 1 hit `p - 1 == -1` and `0`
+    @test gradient(x -> real(sum(x .^ 0)), z)[1] == zeros(T, 3)  # #1761
     @test gradient(x -> real(sum(x .^ 1)), z)[1] == ones(T, 3)
     @test gradient(x -> real(sum(x .^ 2)), z)[1] == zeros(T, 3)
     @test gradient(x -> real(sum(x .^ 3)), z)[1] == zeros(T, 3)
     @test gradient(x -> real(sum(x .^ 4)), z)[1] == zeros(T, 3)
+  end
+
+  # https://github.com/FluxML/Zygote.jl/issues/1761 : `x^0` has derivative 0 at `x == 0` too
+  @testset "literal x^0 at zero: $T" for T in (Float32, Float64, ComplexF32, ComplexF64)
+    @test gradient(x -> real(x^0), zero(T)) === (zero(T),)
+    @test gradient(x -> real(x^0), one(T)) === (zero(T),)
+  end
+  @test gradient(x -> 1.0 * x^0 + 2.0 * x^1 + 3.0 * x^2, 0.0) == (2.0,)
+  @test gradient(x -> sum(1.0 .* x .^ 0 .+ 2.0 .* x .+ 3.0 .* x .^ 2), [0.0, 1.0]) == ([2.0, 8.0],)
+  @test gradient(x -> sum(x .^ 0), [1, 0]) == ([0.0, 0.0],)
+  @testset "literal x^0 with rational input" begin
+    @test gradient(x -> x^0, 0//1) == (0//1,)
+    @test gradient(x -> x^0, 3//2) == (0//1,)
+    @test gradient(x -> sum(x .^ 0), [0//1, 1//1]) == ([0//1, 0//1],)
+    @test gradient(x -> x^2, 0//1) == (0//1,)
+    @test gradient(x -> x^1, 3//2) == (1//1,)
   end
 
   # https://github.com/FluxML/Zygote.jl/issues/1696 : a runtime exponent has its own rule

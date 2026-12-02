@@ -5,11 +5,19 @@ function ChainRulesCore.rrule(
     return convert(T, x), convert_pullback
 end
 
+# The conjugate derivative of `x^p`. For `p == 0` it is zero everywhere, and is returned before
+# `x^(p - 1)` is evaluated: that is `inv(x)`, which throws for `x == 0//1` and would give
+# `0 * Inf == NaN` for floats. The zero has the type the general formula would give.
+function _literal_pow_df(x, ::Val{p}) where {p}
+    p == 0 && return zero(conj(p * inv(oneunit(x))))
+    return conj(p * Base.literal_pow(^, x, Val(p - 1)))
+end
+
 function ChainRulesCore.rrule(
     ::ZygoteRuleConfig, ::typeof(Base.literal_pow), ::typeof(^), x::Number, ::Val{p}
 ) where {p}
     function literal_pow_pullback(Δ)
-        df = conj(p * Base.literal_pow(^,x,Val(p-1)))
+        df = _literal_pow_df(x, Val(p))
         # When the local derivative `df` is exactly zero (e.g. `x^2` at `x == 0`),
         # the gradient contribution is zero even if `Δ` is infinite or `NaN`. This
         # avoids spurious `NaN`s from `0 * Inf` for functions like `sqrt(x^2)`
