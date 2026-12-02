@@ -1035,9 +1035,30 @@ end
 
 function _broadcast_fill(cx, op, r)
   y, _back = _pullback(cx, op, getindex_value(r))
-  back(Δ::AbstractFill) = (nothing, Fill(last(_back(getindex_value(Δ))), size(r)))
-  back(Δ::AbstractArray) = (nothing, last.(_back.(Δ)))
+  function back(Δ::AbstractFill)
+    dx = _fill_dx(_back(getindex_value(Δ)))
+    return (nothing, dx === nothing ? nothing : Fill(dx, size(r)))
+  end
+  back(Δ::AbstractArray) = (nothing, _fill_dxs(_fill_dx.(_back.(Δ)), getindex_value(r)))
   return Fill(y, size(r)), back
+end
+
+# The cotangent of the element of the `Fill`. The pullback of a function like `sign` returns
+# `nothing` instead of a tuple, and that of one which ignores its argument `(nothing, nothing)`.
+_fill_dx(::Nothing) = nothing
+_fill_dx(dxs::Tuple) = last(dxs)
+
+# The cotangents of the elements, from the pullback of each element of `Δ`. When their element type
+# excludes `Nothing` (the usual case) they are the gradient as it is, which is known from the type
+# alone, so nothing is checked or copied, and on a GPU no element is read. An element type of
+# `Nothing` means that none of them has a gradient.
+_fill_dxs(dxs::AbstractArray{Nothing}, z) = nothing
+_fill_dxs(dxs::AbstractArray, z) = Nothing <: eltype(dxs) ? _fill_dxs_nothing(dxs, z) : dxs
+
+# The element type is a union with `Nothing`, or can't be told.
+function _fill_dxs_nothing(dxs, z)
+  all(isnothing, dxs) && return nothing
+  return map(dx -> something(dx, zero(z)), dxs)
 end
 
 # `sort` is a pure permutation of its input, so its pullback scatters the

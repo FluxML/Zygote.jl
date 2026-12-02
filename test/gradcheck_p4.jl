@@ -200,6 +200,39 @@ end
     @test back(z)[1] ≈ back_dense(z)[1]
   end
 
+  # #1750: a scalar pullback that gives `nothing`, as for `sign`, or ignores its argument
+  @testset "unary broadcast with no gradient" begin
+    @test gradient(x -> sum(sign.(Ones(3))) * x, 1.0) == (3.0,)
+    @test gradient(x -> sum(sign.(Fill(x, 3))), 1.0) == (nothing,)
+    @test gradient(x -> sum(sign.(Fill(x, 3))) + x, 1.0) == (1.0,)
+    @test gradient(x -> sum((_ -> 1.0).(Fill(x, 3))) + x, 1.0) == (1.0,)
+    out, back = Zygote.pullback(x -> sign.(x), Fill(0.7, N))
+    @test out == Fill(1.0, N)
+    @test back(Fill(y, N)) === (nothing,)
+    @test back(z) === (nothing,)
+    _, back = Zygote.pullback(x -> (_ -> 1.0).(x), Fill(0.7, N))
+    @test back(Fill(y, N)) === (nothing,)
+    @test back(z) === (nothing,)
+
+    # Some of the elements have a gradient and others don't: the missing ones become zeros.
+    halfgrad(x) = x
+    Zygote.@adjoint halfgrad(x) = x, d -> d > 0 ? (2 * d,) : nothing
+    _, back = Zygote.pullback(x -> halfgrad.(x), Fill(0.7, N))
+    @test back([1.0, -1.0, 2.0, 0.0])[1] == [2.0, 0.0, 4.0, 0.0]
+    @test back(fill(-1.0, 3))[1] === nothing
+    @test back(fill(1.0, 3))[1] == fill(2.0, 3)
+  end
+
+  # The gradient of the dense cotangents is the array made by the pullbacks, with no further copy.
+  @testset "unary broadcast of a Fill with an array cotangent" begin
+    xf = Fill(0.7f0, 1 << 14)
+    _, back = Zygote.pullback(x -> exp.(x), xf)
+    dy = ones(Float32, length(xf))
+    @test back(dy)[1] == fill(exp(0.7f0), length(xf))
+    back(dy)
+    @test @allocated(back(dy)) < 1.1 * sizeof(dy)
+  end
+
   # A new single-argument broadcast rule needs an `AbstractFill` method too, see broadcast.jl.
   # Ambiguities with the broadcast-style rules would need a `Fill` broadcast as a function.
   on_fill(m) = m.sig <: Tuple{Any, Any, typeof(Base.broadcasted), Any, FillArrays.AbstractFill}
