@@ -917,6 +917,32 @@ end
   @test Zygote.unapply((nothing, 2), (1, 2, 3)) == (1, (2, 3))
   @test Zygote.unapply((Zygote.SplatArray((Base.OneTo(2), Base.OneTo(2)), 4), nothing), Any[1, 2, 3, 4, 5]) == ([1 3; 2 4], 5)
   @test Zygote.unapply((Zygote.SplatArray((Base.OneTo(2),), 2), (nothing, nothing)), Tuple(1:50)) == ([1, 2], (3, 4))
+
+  # the cotangents of numbers are the gradient as they are, with no copy, when all of them are used
+  let dxs = Float32[1, 2, 3]
+    @test Zygote._splat_cotangent(dxs, Float32) === dxs
+    @test Zygote._splat_cotangent(dxs, Nothing) === dxs
+    @test Zygote.unapply((Zygote.SplatArray((Base.OneTo(3),), 3, Float32),), Tuple(dxs))[1] == dxs
+  end
+
+  # https://github.com/FluxML/Zygote.jl/issues/1765 : elements that aren't used get zeros
+  f1765(a, b, c) = a .* b
+  p = [1.0, 2.0, 3.0]
+  @test gradient(q -> f1765(q...), p)[1] isa Vector{Float64}
+  @test gradient(q -> f1765(q...), p)[1] == [2.0, 1.0, 0.0] == gradient(q -> f1765(q[1], q[2], q[3]), p)[1]
+  @test gradient(q -> Tuple(q)[2], p)[1] == [0.0, 1.0, 0.0]
+  @test gradient(q -> f1765(sin.(q)...), p)[1] ≈ [cos(1)sin(2), sin(1)cos(2), 0.0]
+  @test gradient(q -> f1765((q .+ 0)...), p)[1] == [2.0, 1.0, 0.0]
+  @test gradient(q -> f1765(q...), reshape(p, 1, 3))[1] == [2.0 1.0 0.0]
+  @test gradient(q -> f1765(q...), Float32[1, 2, 3])[1] == Float32[2, 1, 0]
+  @test gradient(q -> f1765(q...), [1, 2, 3])[1] == [2, 1, 0]
+  @test gradient(q -> 1.0 * length(tuple(q...)), p)[1] === nothing
+  # a splatted slice whose cotangents are all thunks, through the pullback of `getindex`
+  @test gradient(q -> f1765(q[1:2]..., 1.0), p)[1] == [2.0, 1.0, 0.0]
+  @test p .- 0.1 .* gradient(q -> f1765(q...), p)[1] ≈ [0.8, 1.9, 3.0]
+  # arrays of arrays keep `nothing` for an unused element
+  vs = [[1.0], [2.0], [3.0]]
+  @test gradient(vs -> sum(f1765(vs...)), vs)[1] == [[2.0], [1.0], nothing]
 end
 
 @testset "accumulation" begin

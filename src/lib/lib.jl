@@ -425,12 +425,36 @@ _empty(x::Union{Tuple,NamedTuple}) = map(_->nothing, x)
 
 # A splatted array gets an array cotangent, so that it can be accumulated with the cotangents of
 # its other uses (#731, #1717).
-struct SplatArray{A<:Tuple}
+#
+# `Z` is the element type of an array of numbers, so that the cotangent of an element the function
+# doesn't use can be a zero of that type, and `Nothing` otherwise. It is a type parameter and not
+# a field, which would make the struct, and the closure that holds it, larger.
+struct SplatArray{A<:Tuple,Z}
   axes::A
   length::Int
 end
+SplatArray(axes::Tuple, length::Int, ::Type{Z}=Nothing) where {Z} = SplatArray{typeof(axes),Z}(axes, length)
 
-_empty(x::AbstractArray) = SplatArray(axes(x), length(x))
+_empty(x::AbstractArray) = SplatArray(axes(x), length(x), _splat_type(x))
+
+_splat_type(x::AbstractArray{T}) where {T<:Number} = isconcretetype(T) ? T : Nothing
+_splat_type(x::AbstractArray) = Nothing
+
+# The elements that aren't used get `nothing`. For an array of numbers they become zeros, so
+# that the cotangent is a numeric array (#1765), and no element used at all gives `nothing`.
+function _splat_cotangent(dxs::AbstractArray{E}, ::Type{Z}) where {E,Z}
+  # Numbers are not `nothing` or thunks, so when every cotangent is one (known from the element
+  # type, as when all of the elements are used) the array is the gradient already.
+  E <: Number && return dxs
+  all(isnothing, dxs) && return nothing
+  # The cotangents of the elements may be thunks, such as a broadcast's deferred reductions.
+  # An array of thunks can't go through further pullbacks, so they are unthunked here.
+  any(dx -> dx isa AbstractThunk, dxs) && (dxs = map(unthunk_tangent, dxs))
+  (Z === Nothing || !any(isnothing, dxs)) && return dxs
+  T = mapreduce(typeof, promote_type, Iterators.filter(!isnothing, dxs); init = Z)
+  T <: Number || return dxs
+  return T[dx === nothing ? zero(T) : dx for dx in dxs]
+end
 
 # The flat tuple of cotangents is consumed from the left. Taking the `tail` of a long tuple or
 # slicing it specialises on its length, which made the first gradient take seconds for a hundred
@@ -440,9 +464,11 @@ _tail(xs::AbstractVector) = @view xs[2:end]
 
 _unapply(t::SplatArray, xs::Tuple) = _unapply(t, collect(xs))
 
+_splat_eltype(::SplatArray{A,Z}) where {A,Z} = Z
+
 function _unapply(t::SplatArray, xs::AbstractVector)
   n = t.length
-  dx = n == 0 ? nothing : reshape(xs[1:n], t.axes)
+  dx = n == 0 ? nothing : _splat_cotangent(reshape(xs[1:n], t.axes), _splat_eltype(t))
   dx, @view xs[n+1:end]
 end
 
