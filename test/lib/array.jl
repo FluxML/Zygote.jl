@@ -43,6 +43,14 @@ end
 
     y, back = _pullback(Iterators.zip, 1:5, fill(1))
     @test @inferred back(collect(y)) == (nothing, [1.0, 0.0, 0.0, 0.0, 0.0], fill(1.0))
+
+    # Named tuples have no axes, and their gradient is a named tuple (#1161)
+    ztest(a, b, c) = sum(map(sum, zip((; a, b, c), (; a, b, c))))
+    @test gradient(ztest, 1.0, 2.0, 3.0) == (2.0, 2.0, 2.0)
+    @test gradient((a, b) -> sum([x * y for (x, y) in zip((; a, b), [3.0, 4.0])]), 1.0, 2.0) == (3.0, 4.0)
+    @test gradient(nt -> sum(map(prod, zip(nt, [3.0, 4.0]))), (a=1.0, b=2.0)) == ((a=3.0, b=4.0),)
+    y, back = _pullback(Iterators.zip, (a=1.0, b=2.0, c=3.0), [5.0, 6.0])
+    @test back(collect(y)) == (nothing, (a=1.0, b=2.0, c=nothing), [5.0, 6.0])
 end
 
 @testset "adjoints of Iterators.take" begin
@@ -57,6 +65,8 @@ end
         @test gradient(p_ -> sum(map(prod, Iterators.take(p_, 1))), p) == (p,)
         @test gradient(p_ -> sum(x for x in Iterators.take(p_, 1)), p) == (p,)
     end
+
+    @test gradient(nt -> sum(collect(Iterators.take(nt, 2))), (a=1.0, b=2.0, c=3.0)) == ((a=1.0, b=1.0, c=nothing),)
 
     y, back = _pullback(Iterators.take, ones(2, 2), 3)
     @test @inferred back(collect(y)) == (nothing, [1.0 1.0; 1.0 0.0], nothing)
