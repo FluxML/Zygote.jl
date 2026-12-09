@@ -597,6 +597,20 @@ macro code_ir(ex)
   code_irm(ex)
 end
 
+"""
+    @code_adjoint f(args...)
+
+Show the transformed (adjoint) code for differentiating the call `f(args...)`,
+as produced by the source-to-source transform: the instrumented forward pass
+together with the pullback. This is the code [`pullback`](@ref) executes.
+
+Use `Zygote.@code_ir` to see the input code before differentiation instead.
+See `docs/src/internals.md` for a worked example of what the transform produces.
+
+```julia
+julia> Zygote.@code_adjoint foo(1)
+```
+"""
 macro code_adjoint(ex)
-  :(Adjoint($(code_irm(ex)), varargs = varargs($(esc(:($InteractiveUtils.@which $ex))), length(($(esc.(ex.args)...),)))))
+:(Adjoint($(code_irm(ex)), varargs = varargs($(esc(:($InteractiveUtils.@which $ex))), length(($(esc.(ex.args)...),))))
 end
