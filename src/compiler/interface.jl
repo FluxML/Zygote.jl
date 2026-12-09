@@ -612,5 +612,5 @@ julia> Zygote.@code_adjoint foo(1)
 ```
 """
 macro code_adjoint(ex)
-:(Adjoint($(code_irm(ex)), varargs = varargs($(esc(:($InteractiveUtils.@which $ex))), length(($(esc.(ex.args)...)),))))
+:(Adjoint($(code_irm(ex)), varargs = varargs($(esc(:($InteractiveUtils.@which $ex))), length(($(esc.(ex.args)...),)))))
 end
