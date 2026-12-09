@@ -46,7 +46,6 @@ macro tangent(ex)
   gradm(ex)
 end
 
-
 """
     pushforward(f, x...)
 
