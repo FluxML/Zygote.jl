@@ -46,4 +46,32 @@ macro tangent(ex)
   gradm(ex)
 end
 
+
+"""
+    pushforward(f, x...)
+
+Forward-mode automatic differentiation: given a function `f` and primal
+inputs `x...`, return a function mapping input tangents to the output tangent,
+i.e. the Jacobian-vector product of `f` at `x...` in the direction of the
+tangents. The tangent of `f` itself is taken to be zero.
+
+```julia
+df = pushforward(f, x...)
+dy = df(ẋ...)
+```
+
+For a scalar function of one variable this is just the derivative
+times the input tangent. `pushforward` is also used internally for
+forward-over-reverse differentiation (e.g. in `hessian`).
+
+See also [`pullback`](@ref) for the reverse-mode equivalent.
+
+```jldoctest; setup=:(using Zygote)
+julia> pushforward(x -> x^2, 3.0)(1.0)
+6.0
+
+julia> pushforward(x -> x^2, 3.0)(2.0)
+12.0
+```
+"""
 pushforward(f, x...) = (ẋ...) -> _pushforward((zerolike(f), ẋ...), f, x...)[2]
