@@ -51,6 +51,8 @@ end
     @test gradient(nt -> sum(map(prod, zip(nt, [3.0, 4.0]))), (a=1.0, b=2.0)) == ((a=3.0, b=4.0),)
     y, back = _pullback(Iterators.zip, (a=1.0, b=2.0, c=3.0), [5.0, 6.0])
     @test back(collect(y)) == (nothing, (a=1.0, b=2.0, c=nothing), [5.0, 6.0])
+    # A closure that is not a singleton goes through ∇map, which needs the same restore
+    @test gradient(nt -> (c = Ref(0.0); sum([x * (c[] += 1) for x in nt])), (a=1.0, b=2.0, c=3.0)) == ((a=1.0, b=2.0, c=3.0),)
 end
 
 @testset "adjoints of Iterators.take" begin
