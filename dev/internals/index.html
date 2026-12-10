@@ -67,7 +67,24 @@ CodeInfo(
 └──      return %2</code></pre><p>We convert the code to SSA form using Julia&#39;s built-in IR data structure, after which it looks like this.</p><pre><code class="language-julia hljs">julia&gt; Zygote.@code_ir foo(1)
 1 1 ─ %1 = (Main.bar)(_2)::Any
   │   %2 = (Main.baz)(%1)::Any
-  └──      return %2</code></pre><p>(There isn&#39;t much difference unless there&#39;s some control flow.)</p><p>The code is then differentiated by the code in <code>compiler/reverse.jl</code>. You can see the output with <code>@code_adjoint</code>.</p><pre><code class="language-julia hljs">julia&gt; Zygote.@code_adjoint foo(1)
+  └──      return %2</code></pre><p>(There isn&#39;t much difference unless there&#39;s some control flow.)</p><p>The code is then differentiated by the code in <code>compiler/reverse.jl</code>. You can see the output with <code>@code_adjoint</code>.</p><article><details class="docstring" open="true"><summary id="Zygote.@code_adjoint"><a class="docstring-binding" href="#Zygote.@code_adjoint"><code>Zygote.@code_adjoint</code></a> — <span class="docstring-category">Macro</span></summary><section><div><pre><code class="language-julia hljs">@code_adjoint f(args...)</code></pre><p>Show the code Zygote generates to differentiate the call <code>f(args...)</code>: the forward pass and the pullback (backward pass). This is useful for debugging and for learning how Zygote works. To see the code before Zygote transforms it, use <code>Zygote.@code_ir</code>. Calls inside <code>f</code> appear as <code>_pullback</code> calls. If an <code>rrule</code> or <code>@adjoint</code> exists for <code>f</code> itself, Zygote uses it instead of this code.</p><pre><code class="language-julia hljs">julia&gt; foo(x) = sin(x) * 2;
+
+julia&gt; Zygote.@code_adjoint foo(1.0)
+Zygote.Adjoint(1: (%3, %4 :: Zygote.Context, %1, %2)
+  %5 = Zygote._pullback(%4, Main.sin, %2)
+  %6 = Base.getindex(%5, 1)
+  %7 = Base.getindex(%5, 2)
+  %8 = Zygote._pullback(%4, Main.:*, %6, 2)
+  %9 = Base.getindex(%8, 1)
+  %10 = Base.getindex(%8, 2)
+  return %9, 1: (%1)
+  %2 = Zygote.unbuffer(%1)
+  %3 = (@10)(%2)
+  %4 = Zygote.gradindex(%3, 2)
+  %5 = (@7)(%4)
+  %6 = Zygote.gradindex(%5, 2)
+  %7 = Zygote.tuple(nothing, %6)
+  return %7)</code></pre></div><a class="docs-sourcelink" target="_blank" href="https://github.com/FluxML/Zygote.jl/blob/31b111a4a24ea7cc46710e816669ac4109f4096e/src/compiler/interface.jl#L600-L630">source</a></section></details></article><pre><code class="language-julia hljs">julia&gt; Zygote.@code_adjoint foo(1)
 1 1 ─ %1  = (Zygote._pullback)(_2, Zygote.unwrap, Main.bar)::Any
   │   %2  = (Base.getindex)(%1, 1)::Any
   │         (Base.getindex)(%1, 2)::Any
@@ -132,4 +149,4 @@ julia&gt; back(1)
 julia&gt; y, back = Zygote._pullback(bad, 1);
 
 julia&gt; back(1) # ok, here&#39;s our issue. Lather, rinse, repeat.
-ERROR: bad</code></pre><p>Of course, our goal is that you never have to do this, but until Zygote is more mature it can be a useful way to narrow down test cases.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../profiling/">« Profiling</a><a class="docs-footer-nextpage" href="../glossary/">Glossary »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Thursday 10 December 2026 07:53">Thursday 10 December 2026</span>. Using Julia version 1.13.4.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
+ERROR: bad</code></pre><p>Of course, our goal is that you never have to do this, but until Zygote is more mature it can be a useful way to narrow down test cases.</p></article><nav class="docs-footer"><a class="docs-footer-prevpage" href="../profiling/">« Profiling</a><a class="docs-footer-nextpage" href="../glossary/">Glossary »</a><div class="flexbox-break"></div><p class="footer-message">Powered by <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> and the <a href="https://julialang.org/">Julia Programming Language</a>.</p></nav></div><div class="modal" id="documenter-settings"><div class="modal-background"></div><div class="modal-card"><header class="modal-card-head"><p class="modal-card-title">Settings</p><button class="delete"></button></header><section class="modal-card-body"><p><label class="label">Theme</label><div class="select"><select id="documenter-themepicker"><option value="auto">Automatic (OS)</option><option value="documenter-light">documenter-light</option><option value="documenter-dark">documenter-dark</option><option value="catppuccin-latte">catppuccin-latte</option><option value="catppuccin-frappe">catppuccin-frappe</option><option value="catppuccin-macchiato">catppuccin-macchiato</option><option value="catppuccin-mocha">catppuccin-mocha</option></select></div></p><hr/><p>This document was generated with <a href="https://github.com/JuliaDocs/Documenter.jl">Documenter.jl</a> version 1.20.0 on <span class="colophon-date" title="Thursday 10 December 2026 08:57">Thursday 10 December 2026</span>. Using Julia version 1.13.4.</p></section><footer class="modal-card-foot"></footer></div></div></div></body></html>
