@@ -46,4 +46,28 @@ macro tangent(ex)
   gradm(ex)
 end
 
+"""
+    pushforward(f, x...)
+
+Forward-mode derivative of `f` at `x...`. Returns a function that takes one tangent
+(a direction) for each argument in `x`, and gives the derivative of `f(x...)` along
+those tangents, i.e. the Jacobian-vector product `J * ẋ`.
+
+This uses Zygote's own forward mode, which handles scalar code but only a few array
+operations (e.g. `sum(x)`, `A * B`, `x .+ y`, `tanh.(x)`). For general array code use
+[`jvp`](@ref Zygote.jvp), which computes the same product with ForwardDiff.
+
+```jldoctest; setup=:(using Zygote)
+julia> pushforward(sin, 1.0)(1.0)  # same as cos(1.0)
+0.5403023058681398
+
+julia> mul(x, y) = x * y;
+
+julia> pushforward(mul, 2.0, 3.0)(1.0, 0.0)  # move only x: d(x*y)/dx = y
+3.0
+
+julia> pushforward(mul, 2.0, 3.0)(0.0, 1.0)  # move only y: d(x*y)/dy = x
+2.0
+```
+"""
 pushforward(f, x...) = (ẋ...) -> _pushforward((zerolike(f), ẋ...), f, x...)[2]

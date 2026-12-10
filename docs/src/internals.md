@@ -144,6 +144,10 @@ julia> Zygote.@code_ir foo(1)
 
 The code is then differentiated by the code in `compiler/reverse.jl`. You can see the output with `@code_adjoint`.
 
+```@docs
+Zygote.@code_adjoint
+```
+
 ```julia
 julia> Zygote.@code_adjoint foo(1)
 1 1 ─ %1  = (Zygote._pullback)(_2, Zygote.unwrap, Main.bar)::Any
