@@ -597,6 +597,35 @@ macro code_ir(ex)
   code_irm(ex)
 end
 
+"""
+    @code_adjoint f(args...)
+
+Show the code Zygote generates to differentiate the call `f(args...)`:
+the forward pass and the pullback (backward pass). This is useful for
+debugging and for learning how Zygote works. To see the code before
+Zygote transforms it, use `Zygote.@code_ir`.
+
+```julia
+julia> foo(x) = sin(x) * 2;
+
+julia> Zygote.@code_adjoint foo(1.0)
+Zygote.Adjoint(1: (%3, %4 :: Zygote.Context, %1, %2)
+  %5 = Zygote._pullback(%4, Main.sin, %2)
+  %6 = Base.getindex(%5, 1)
+  %7 = Base.getindex(%5, 2)
+  %8 = Zygote._pullback(%4, Main.:*, %6, 2)
+  %9 = Base.getindex(%8, 1)
+  %10 = Base.getindex(%8, 2)
+  return %9, 1: (%1)
+  %2 = Zygote.unbuffer(%1)
+  %3 = (@10)(%2)
+  %4 = Zygote.gradindex(%3, 2)
+  %5 = (@7)(%4)
+  %6 = Zygote.gradindex(%5, 2)
+  %7 = Zygote.tuple(nothing, %6)
+  return %7)
+```
+"""
 macro code_adjoint(ex)
   :(Adjoint($(code_irm(ex)), varargs = varargs($(esc(:($InteractiveUtils.@which $ex))), length(($(esc.(ex.args)...),)))))
 end
