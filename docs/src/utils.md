@@ -22,6 +22,7 @@ that is differentiated again: Zygote differentiates them by forward over reverse
 ```@docs
 Zygote.jvp
 Zygote.vjp
+Zygote.pushforward
 ```
 
 Zygote also provides a set of helpful utilities. These are all "user-level" tools –

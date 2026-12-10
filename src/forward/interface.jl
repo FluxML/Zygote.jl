@@ -49,12 +49,13 @@ end
 """
     pushforward(f, x...)
 
-Forward-mode derivative of `f` at `x`. Returns a function that takes one tangent
-(a direction) for each argument in `x`, and gives how fast `f(x...)` changes
-in that direction, i.e. the Jacobian-vector product `J * ẋ`.
+Forward-mode derivative of `f` at `x...`. Returns a function that takes one tangent
+(a direction) for each argument in `x`, and gives the derivative of `f(x...)` along
+those tangents, i.e. the Jacobian-vector product `J * ẋ`.
 
-This uses Zygote's own forward mode. See also [`jvp`](@ref Zygote.jvp),
-which computes the same product using ForwardDiff.
+This uses Zygote's own forward mode, which handles scalar code but only a few array
+operations (e.g. `sum(x)`, `A * B`, `x .+ y`, `tanh.(x)`). For general array code use
+[`jvp`](@ref Zygote.jvp), which computes the same product with ForwardDiff.
 
 ```jldoctest; setup=:(using Zygote)
 julia> pushforward(sin, 1.0)(1.0)  # same as cos(1.0)

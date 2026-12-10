@@ -604,6 +604,8 @@ Show the code Zygote generates to differentiate the call `f(args...)`:
 the forward pass and the pullback (backward pass). This is useful for
 debugging and for learning how Zygote works. To see the code before
 Zygote transforms it, use `Zygote.@code_ir`.
+Calls inside `f` appear as `_pullback` calls. If an `rrule` or `@adjoint`
+exists for `f` itself, Zygote uses it instead of this code.
 
 ```julia
 julia> foo(x) = sin(x) * 2;
