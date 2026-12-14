@@ -273,6 +273,22 @@ const EmptyReduceError = typeof(try sum(a^2 for a in Float64[]) catch e; e end)
   @test gradient((x, p) -> sum(mapreduce(a -> a^2, +, x; dims=1, init=p)), zeros(0, 3), 2.0) == (zeros(0, 3), 3.0)
   @test_throws EmptyReduceError gradient(x -> mapreduce(a -> a^2, +, x), Float64[])
 
+  # `prod(f, x; dims, init)` goes through Base's in-place `mapreduce(f, Base.mul_prod, ...)` (#1801)
+  for f in (abs2, sin, x -> x^2 + 1)
+    @test gradtest(x -> prod(f, x; dims=1), (3, 4))
+    @test gradtest(x -> prod(f, x; dims=(1, 2)), (3, 4))
+    @test gradtest(x -> prod(f, x; dims=2, init=2.0), (3, 4))
+    x = randn(3, 4)
+    @test gradient(x -> sum(prod(f, x; dims=1)), x)[1] ≈ gradient(x -> sum(prod(f.(x); dims=1)), x)[1]
+  end
+  x = [1.0 2.0 0.5; 3.0 -1.0 2.0]
+  @test gradient(x -> sum(prod(abs2, x; dims=1)), x) == ([18.0 4.0 4.0; 6.0 -8.0 1.0],)
+  @test gradient((x, p) -> sum(prod(a -> a * p, x; dims=2)), x, 2.0) == ([8.0 4.0 16.0; -16.0 48.0 -24.0], -60.0)
+  @test gradient((x, p) -> sum(prod(abs2, x; dims=1, init=p)), x, 3.0) == ([54.0 12.0 12.0; 18.0 -24.0 3.0], 14.0)
+  @test gradient((x, p) -> prod(abs2, x; init=p), [1.0, 2.0], 3.0) == ([24.0, 12.0], 4.0)
+  @test gradient(x -> sum(prod(abs2, x; dims=1)), zeros(0, 3)) == (zeros(0, 3),)
+  @test gradient((x, p) -> sum(prod(abs2, x; dims=1, init=p)), zeros(0, 3), 2.0) == (zeros(0, 3), 3.0)
+
   # the generic path is quadratic in the length (#1691): ~32 MiB for this input
   x = rand(2000)
   for g in (x -> mapreduce(abs2, +, x), x -> mapreduce(abs2, *, x), x -> reduce(+, x), x -> reduce(*, x),

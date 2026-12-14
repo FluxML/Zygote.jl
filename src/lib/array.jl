@@ -500,6 +500,17 @@ function _pullback(cx::AContext, ::Core.kwftype(typeof(mapreduce)), kws::NamedTu
   return y, mapreduce_kw_pullback
 end
 
+# `prod(f, xs; dims, init)` calls `mapreduce(f, Base.mul_prod, xs; ...)`, whose generic
+# Base method writes into its output array, so route it to the `mapreduce` path above.
+function _pullback(cx::AContext, ::Core.kwftype(typeof(prod)), kws::NamedTuple,
+                   ::typeof(prod), f, xs::AbstractArray)
+  isempty(xs) && return prod(f, xs; kws...),
+                        Δ -> (nothing, _empty_kw_tangent(kws, Δ), nothing, nothing, zero.(xs))
+  y, back = _pullback(cx, _mapreduce_kw, kws, f, *, xs)
+  prod_kw_pullback(Δ) = (b = back(Δ); b === nothing ? nothing : (nothing, b[2], nothing, b[3], b[5]))
+  return y, prod_kw_pullback
+end
+
 # The ChainRules rules for `foldl` and `accumulate` work out the cotangent of `init`, but
 # cannot return it, as an `rrule` has no slot for keywords (ChainRules.jl#567, #1684).
 # These run the same algorithm, keeping each step's pullback to call them in reverse order.
