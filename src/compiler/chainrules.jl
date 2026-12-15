@@ -258,12 +258,46 @@ The pullback is appropriately wrapped up to follow Zygote conventions.
 """
 @inline function chain_rrule(config, f, args...)
   y, back = rrule(config, f, args...)
-  return y, zback(back, args)
+  return y, zback(config.context, back, args)
 end
 
-zback(back, args) = ZBack(back)
+@inline function zback(ctx, back, args)
+  zb = ZBack(back)
+  any(x -> x isa AbstractDict, args) || return zb
+  # Only dictionaries written during the forward pass have a setindex! pullback
+  # waiting for their cotangents. Don't retain the primal arguments.
+  grads = map(x -> x isa AbstractDict ? get(cache(ctx), x, nothing) : nothing, args)
+  all(isnothing, grads) && return zb
+  function dict_zpullback(dy)
+    dxs = zb(dy)
+    dxs === nothing && return nothing
+    return (first(dxs), accum_dict_grads(grads, Base.tail(dxs))...)
+  end
+  return dict_zpullback
+end
+
+# Tuple map can skip the pullback of an unused result. The writes to the
+# cache still matter when differentiating the pullback itself.
+accum_dict_grads(::Tuple{}, ::Tuple{}) = ()
+function accum_dict_grads(grads, dxs)
+  dx = accum_dict_grad(first(grads), first(dxs))
+  return (dx, accum_dict_grads(Base.tail(grads), Base.tail(dxs))...)
+end
+
+accum_dict_grad(::Nothing, dx) = dx
+function accum_dict_grad(grad, dx)
+  dx isa AbstractThunk && (dx = unthunk_tangent(dx))
+  dx isa Tangent{<:AbstractDict} && (dx = ChainRulesCore.backing(dx))
+  dx isa AbstractDict || return dx
+  grad === dx && return grad
+  for (k, v) in dx
+    grad[k] = accum(get(grad, k, nothing), wrap_chainrules_output(v))
+  end
+  return grad
+end
+
 # Functions, types and `Val`s for e.g. `literal_pow(^, x, Val(2))` and `convert(T, x)`.
-zback(back, ::Tuple{Vararg{Union{Number,Function,Type,Val}}}) = ScalarZBack(ZBack(back))
+zback(ctx, back, ::Tuple{Vararg{Union{Number,Function,Type,Val}}}) = ScalarZBack(ZBack(back))
 
 
 """
@@ -274,7 +308,7 @@ As per [`chain_rrule`](@ref) but with support for kwargs.
 """
 @inline function chain_rrule_kw(config, kwf, kwargs, f, args...)
   y, back = rrule(config, f, args...; kwargs...)
-  zb = zback(back, args)
+  zb = zback(config.context, back, args)
   function kw_zpullback(dy)
     dxs = zb(dy)
     if dxs === nothing  # if dxs is nothing, then all partiaols are nothing

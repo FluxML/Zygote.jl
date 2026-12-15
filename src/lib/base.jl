@@ -111,9 +111,13 @@ end
 end
 
 @adjoint! function setindex!(d::AbstractDict, v, k)
+  grad = grad_mut(__context__, d)
   setindex!(d, v, k), function (_)
-    Δ = get(grad_mut(__context__, d), k, nothing)
-    delete!(grad_mut(__context__, d), k)
+    Δ = get(grad, k, nothing)
+    # The read above carries the derivative. Don't differentiate Dict's bookkeeping.
+    ChainRulesCore.ignore_derivatives() do
+      delete!(grad, k)
+    end
     (nothing, Δ, nothing)
   end
 end
