@@ -53,6 +53,10 @@ end
     @test back(collect(y)) == (nothing, (a=1.0, b=2.0, c=nothing), [5.0, 6.0])
     # A closure that is not a singleton goes through ∇map, which needs the same restore
     @test gradient(nt -> (c = Ref(0.0); sum([x * (c[] += 1) for x in nt])), (a=1.0, b=2.0, c=3.0)) == ((a=1.0, b=2.0, c=3.0),)
+    # With vector seeds, a singleton and a capturing comprehension give cotangents of the same type
+    two(t) = (c = 2.0; ([x^2 for x in t], [x * c for x in t]))
+    @test _pullback(two, (a=1.0, b=2.0, c=3.0))[2]((ones(3), ones(3))) == (nothing, (a=4.0, b=6.0, c=8.0))
+    @test _pullback(two, (1.0, 2.0, 3.0))[2]((ones(3), ones(3))) == (nothing, (4.0, 6.0, 8.0))
 end
 
 @testset "adjoints of Iterators.take" begin

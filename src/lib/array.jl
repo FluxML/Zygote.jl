@@ -255,6 +255,11 @@ _restore(dx, ax::Tuple) = axes(dx) == ax ? dx : reshape(vcat(dx, falses(prod(map
 _restore(dx, ::Val{N}) where {N} = ntuple(i -> get(dx,i,nothing), N)
 _restore(dx, ::Type{NamedTuple{K}}) where {K} = NamedTuple{K}(_restore(dx, Val(length(K))))
 _restore(dx, ::Number) = only(dx)
+# `map` over a tuple or named tuple with a vector Δ (as from a comprehension over it) gives a
+# vector cotangent; restore it to the argument's type, as the other branches of `∇map` do,
+# so that cotangents from both can be accumulated.
+_restore_vector(dx, ax) = dx
+_restore_vector(dx::AbstractVector, ax::Union{Val, Type{<:NamedTuple}}) = _restore(dx, ax)
 
 # Sometimes a pullback doesn't return a Tuple, but rather returns only a
 # single nothing to say "all arguments have zero cotangent". This function is needed to
@@ -270,7 +275,7 @@ for (mapfunc,∇mapfunc) in [(:map,:∇map),(:pmap,:∇pmap)]
     function map_back(Δ)
       if Base.issingletontype(F) && length(args) == 1
         Δarg = $mapfunc(((_,pb), δ) -> last_or_nothing(pb(δ)), ys_and_backs, Δ) # No unzip needed
-        (nothing, Δarg)
+        (nothing, _restore_vector(Δarg, arg_ax[1]))
       elseif Base.issingletontype(F)
         # Ensures `f` is pure: nothing captured & no state.
         unzipped = _unzip($mapfunc(((_,pb), δ) -> tailmemaybe(pb(δ)), ys_and_backs, Δ), Val(N))
