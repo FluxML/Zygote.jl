@@ -56,6 +56,33 @@ using LogExpFunctions: logaddexp
         end
     end
 
+    @testset "Dict cotangents from rrules" begin  # issue 1763
+        dict_loss(d; wrapped=false) = sum(abs2, d[:w])
+        function ChainRulesCore.rrule(::typeof(dict_loss), d::Dict; wrapped=false)
+            w = d[:w]
+            function dict_loss_back(Δ)
+                dw = Dict(:w => 2Δ .* w)
+                return NoTangent(), wrapped ? Tangent{typeof(d)}(dw) : dw
+            end
+            return dict_loss(d; wrapped), dict_loss_back
+        end
+
+        loss(w) = dict_loss(Dict(:w => w))
+        function mixed(w)
+            d = Dict(:w => w)
+            dict_loss(d; wrapped=true) + sum(d[:w])
+        end
+        x = [3.0, -2.0]
+        @test only(gradient(loss, x)) == 2x
+        @test only(gradient(mixed, x)) == 2x .+ 1
+        @test only(gradient(w -> sum(only(gradient(loss, w))), x)) == [2.0, 2.0]
+
+        # A Dict passed in from outside the differentiated function has no writes to undo.
+        _, back = pullback(dict_loss, Dict(:w => x))
+        @test only(back(1.0))[:w] == 2x
+        @test only(back(2.0))[:w] == 4x
+    end
+
     @testset "Multiple output single input" begin
         simo_rrule_hitcount = Ref(0)
         simo_pullback_hitcount = Ref(0)
