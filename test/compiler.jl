@@ -59,6 +59,11 @@ y, back = @test_inferred pullback(f, 5)
 y, back = @test_inferred pullback(Core._apply, +, (1, 2, 3))
 @test_inferred back(1)
 
+@testset "inference through nested splats (#1810)" begin
+  product(x, y) = *(x, (x, y)...)
+  @test @inferred(gradient((xs...) -> product(xs...), 2.0, 2.5)) == (10.0, 4.0)
+end
+
 @testset "oftype pullback (#1751)" begin
   f(x, y) = sin(x) * cos(y) + x * oftype(x, y)
   for y in (2.0, 2.0f0)

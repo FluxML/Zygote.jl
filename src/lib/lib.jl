@@ -556,8 +556,10 @@ end
 
 unapply(t, xs) = _unapply(t, xs)[1]
 
+# Calling the builtin directly avoids the inference recursion limit that the
+# Core._apply wrapper can trigger in nested splats (#1810).
 @_adjoint_keepthunks! function Core._apply(f, args...)
-  y, back = Core._apply(_pullback, (__context__, f), args...)
+  y, back = Core._apply_iterate(iterate, _pullback, (__context__, f), args...)
   st = map(_empty, args)
   y, function (Δ)
     Δ = back(Δ)
@@ -567,7 +569,7 @@ unapply(t, xs) = _unapply(t, xs)[1]
 end
 
 @_adjoint_keepthunks! function Core._apply_iterate(::typeof(iterate), f, args...)
-  y, back = Core._apply(_pullback, (__context__, f), args...)
+  y, back = Core._apply_iterate(iterate, _pullback, (__context__, f), args...)
   st = map(_empty, args)
   y, function (Δ)
     Δ = back(Δ)
