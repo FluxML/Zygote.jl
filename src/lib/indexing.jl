@@ -25,6 +25,9 @@ end
 
 const IndexThunk = Thunk{<:IndexCotangent}
 
+# For one entry of an array on the host, as `x[i]` or `view(x, i)`. It evaluates to a `OneElement`.
+const EntryThunk = Thunk{<:IndexCotangent{<:HostArray,<:Any,<:Any,<:Tuple{Vararg{Integer}}}}
+
 const SingleIndexCotangent = Union{IndexThunk,ChainRules.OneElement}
 
 # Keep the reads in `sum(i -> x[i] * x[i+1], ...)` sparse until the closure's
@@ -54,11 +57,16 @@ _numbers(dy::AbstractArray{<:Number}) = dy
 _numbers(dy::AbstractArray{<:AbstractZero}) = dy
 _numbers(dy::Union{AbstractArray,ChainRulesCore.Tangent{<:Any,<:Tuple}}) = [d isa AbstractZero ? false : d for d in dy]
 
-# Always a new array
+# Always a new array, or a `OneElement`
 function index_adjoint(x, dy, inds)
   dx = fill!(similar(x, eltype(dy), axes(x)), zero(eltype(dy)))
   return ProjectTo(x)(addindex!(dx, dy, inds))
 end
+index_adjoint(x::HostArray, dy, inds::Tuple{Vararg{Integer}}) =
+  ProjectTo(x)(ChainRules.OneElement(only(dy), Tuple(CartesianIndices(x)[inds...]), axes(x)))
+
+# Rules may pass it to BLAS or an FFT, so are given an `Array` instead of a `OneElement`.
+wrap_chainrules_input(t::EntryThunk) = wrap_chainrules_input(t.f())
 
 for f in (:getindex, :view)
   back = Symbol(f, :_pullback)
@@ -66,7 +74,7 @@ for f in (:getindex, :view)
     y, plain_inds = index_primal($f, x, inds)
     project = ProjectTo(y)
     function $back(Δ)
-      dx = index_cotangent(x, project, wrap_chainrules_input(Δ), plain_inds)
+      dx = index_cotangent(x, project, index_input(Δ), plain_inds)
       return dx === nothing ? nothing : (nothing, dx, ntuple(Returns(nothing), Val(N))...)
     end
     return y, $back
@@ -105,20 +113,17 @@ device_index(x, i) = isbits(i) ? i : copyto!(similar(x, eltype(i), size(i)), con
 device_index(x, i::AbstractGPUArray) = i
 device_index(x, i::AnyGPUArray) = copy(i)
 
-function index_cotangent(x, project, dy, inds)
-  c = IndexCotangent(x, project, bound_thunk(dy), inds)
-  # A scalar view has one entry. Keep it visible to wrap_chainrules_input,
-  # which materialises it for rules that need a dense array (e.g. FFTW).
-  if x isa HostArray && project isa ProjectTo{AbstractArray} && inds isa Tuple{Vararg{Integer}}
-    d = slice_cotangent(c)
-    return d isa AbstractZero ? nothing : one_element(x, only(d), inds)
-  end
-  return Thunk(c)
-end
+index_input(Δ) = wrap_chainrules_input(Δ)
+index_input(Δ::EntryThunk) = Δ
+
+index_cotangent(x, project, dy, inds) = Thunk(IndexCotangent(x, project, bound_thunk(dy), inds))
 index_cotangent(x, project, ::AbstractZero, inds) = nothing
-index_cotangent(x::HostArray, project::ProjectTo{<:Number}, dy::Number, inds) =
-  one_element(x, project(dy), inds)
-one_element(x, dy, inds) = ProjectTo(x)(ChainRules.OneElement(dy, Tuple(CartesianIndices(x)[inds...]), axes(x)))
+# An entry of `x[inds...]` is one of `x`.
+function index_cotangent(x::HostArray, ::ProjectTo{<:AbstractArray}, dy::EntryThunk, inds)
+  c = dy.f
+  I = @inbounds view(CartesianIndices(x), map(recount, inds)...)
+  return Thunk(IndexCotangent(x, c.project, c.dy, Tuple(I[c.inds...])))
+end
 # for arrays of `Bool`s
 index_cotangent(x, ::ProjectTo{<:AbstractZero}, dy, inds) = nothing
 index_cotangent(x, ::ProjectTo{<:AbstractZero}, ::AbstractZero, inds) = nothing
@@ -149,7 +154,7 @@ end
 """
 addindex!(dx, dy, inds) = ChainRules.∇getindex!(dx, dy, inds...)
 addindex!(dx::Array, dy::Number, inds) = (dx[inds...] += dy; dx)
-addindex!(dx::Array, dy::AbstractArray, ::Tuple{}) = (dx[] += only(dy); dx)
+addindex!(dx::Array, dy::AbstractArray, inds::Tuple{Vararg{Integer}}) = (dx[inds...] += only(dy); dx)
 
 function addindex!(dx::Array, dy::AbstractArray, inds)
   # Checked again, in case the forward pass was followed by a mutation of `inds`.

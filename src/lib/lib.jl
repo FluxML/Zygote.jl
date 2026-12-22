@@ -202,9 +202,11 @@ each `x[i]` in a loop would copy the whole cotangent of `x`.
 
 The reverse pass uses each partial sum once, and calls `unbuffer` on it before
 handing it to a pullback or returning it, so the buffer never escapes.
+
+It is mutable to be allocated once, instead of boxed anew at each step of a loop.
 """
-struct AccumBuffer{A<:BufferArray}
-  data::A
+mutable struct AccumBuffer{A<:BufferArray}
+  const data::A
 end
 
 unbuffer(x) = x
@@ -231,6 +233,7 @@ accum!!(x::AbstractThunk, y::AbstractThunk) =
 accum!!(x::DeferredThunk, y::DeferredThunk) = defer(accum, x, y)
 
 accum!!(x::AccumBuffer, y) = _add!!(x, y)
+@inline accum!!(x::AccumBuffer, y::EntryThunk) = _add!!(x, y)
 accum!!(x, y::AccumBuffer) = _add!!(y, x)
 accum!!(x::AccumBuffer, y::AccumBuffer) = _add!!(x, y.data)
 accum!!(x::AccumBuffer, ::Nothing) = x
@@ -276,10 +279,15 @@ function accum!!(x, y, zs...)
   end
 end
 
-# `accum` of arrays broadcasts into a fresh array, which can then be owned.
+# `accum` of arrays broadcasts into a fresh array, which can then be owned, but passes on a lone
+# one (#1748). These are told apart by type, as loops and sums of `x[i]` are slow if the type of
+# the result isn't inferred.
+_buffer(x::AbstractArray, ::Nothing...) = x
+_buffer(::Nothing, y, zs...) = _buffer(y, zs...)
 function _buffer(x, ys...)
   z = accum(any(y -> y isa AnyGPUArray, ys) ? x : _flat_gpu(x), ys...)
-  z isa BufferArray && !any(y -> _mightalias(z, y), (x, ys...)) ? AccumBuffer(z) : z
+  z isa BufferArray || return z
+  return AccumBuffer(any(y -> _mightalias(z, y), (x, ys...)) ? copy(z) : z)
 end
 _mightalias(z, x) = x isa AbstractArray && Base.mightalias(z, x)
 
@@ -300,6 +308,7 @@ _own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
 _own(t::IndexSumThunk) = _own(t.f)
 _own(s::IndexSum) = foldl(_add!!, Base.tail(s.terms); init=_own(first(s.terms)))
 _own_new(x) = x isa BufferArray ? AccumBuffer(x) : x
+_own_new(x::ChainRules.OneElement) = _own(x)
 
 function _dense(x::ChainRules.OneElement{T}) where {T}
   dx = fill!(similar(Array{T}, axes(x)), zero(T))
@@ -311,7 +320,7 @@ _add!!(x, y) = accum(x, _unthunk(y))
 _add!!(b::AccumBuffer, ::Nothing) = b
 _add!!(b::AccumBuffer, y::AbstractThunk) = _add!!(b, _unthunk(y))
 _add!!(b::AccumBuffer, y::IndexSumThunk) = foldl(_add!!, y.f.terms; init=b)
-function _add!!(b::AccumBuffer, y::IndexThunk)
+@inline function _add!!(b::AccumBuffer, y::IndexThunk)
   dx, c = b.data, y.f
   dy = slice_cotangent(c)
   dy isa AbstractZero && return b

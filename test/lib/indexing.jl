@@ -34,6 +34,11 @@ import ForwardDiff
     @test Zygote.addindex!(copy(dx), dy, to_indices(dx, inds)) ≈ dx_ref
     x = JLArray(dx)
     @test Array(Zygote.addindex!(x, JLArray(dy), Zygote.device_indices(x, inds))) ≈ dx_ref
+    # of `dx[inds...][end]`
+    isempty(dy) && continue
+    t = Zygote.index_cotangent(dy, ProjectTo(1.0), 1.0, (length(dy),))
+    t = Zygote.index_cotangent(dx, ProjectTo(dy), t, to_indices(dx, inds))
+    @test Zygote.unthunk_tangent(t) == addindex_reference(zero(dx), eachindex(dy) .== length(dy), inds)
   end
 
   @testset "scatter_add! of $T" for T in (Float16, ComplexF32, ForwardDiff.Dual{Nothing,Float32,2})
@@ -70,6 +75,7 @@ import ForwardDiff
     @test gradient(x -> x[1, 2, 1] * x[1], [1 2; 3 4]) == ([2 1; 0 0],)
     @test gradient(x -> x[1] + sum(x[1:2]) + x[1, 2], [1.0 3.0; 2.0 4.0]) == ([2 1; 1 0],)
     @test gradient(x -> view(x, 2)[]^2, [1.0, 3.0]) == ([0, 6],)
+    @test gradient(x -> x[2:3][2] + x'[:, 1:2][2], [1.0, 2.0, 3.0]) == ([0, 1, 1],)
     @test gradient(x -> sum(x[1:2] .* 2.0), [true, false]) == (nothing,)
   end
 
@@ -126,6 +132,10 @@ import ForwardDiff
     @test typeof(nested(3)) == typeof(nested(4))
     shrink(x) = (while length(x) > 1; x = x[2:end]; end; x[1])
     @test gradient(shrink, ones(20))[1] == [zeros(19); 1]
+
+    # loops and sums of `x[i]` are slow if this isn't inferred
+    b = Zygote.AccumBuffer(zero(x))
+    @test @inferred(Zygote.accum!!(b, index_thunk(ones(3)))) === b
   end
 
   @testset "sums with captured arrays (#365)" begin
