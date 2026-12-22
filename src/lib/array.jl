@@ -34,6 +34,7 @@ end
 
 # Array Constructors
 @adjoint function (::Type{T})(x::Number, sz) where {T <: Fill}
+    back(Δ::ChainRules.OneElement) = (isderiving() ? sum(Δ) : Δ.val, nothing)
     back(Δ::AbstractArray) = (lazy_cotangent(x, () -> sum(Δ)), nothing)
     back(Δ::NamedTuple) = (Δ.value, nothing)
     return Fill(x, sz), back
@@ -426,6 +427,38 @@ end
 
 # Reductions
 
+# The generic sum rule adds closure tangents with `+`, materialising a whole array
+# for each `x[i]` or `view(x, :, i)` captured by the closure (#365).
+function _use_sum_pullback(rule, f, args)
+  rule === nothing && return false
+  f === typeof(sum) || args[1] <: NamedTuple{(:dims,)} || return false
+  return rule.method.module === ChainRules &&
+    rule.method.sig == Tuple{typeof(rrule), RuleConfig{>:HasReverseMode}, typeof(sum), Any, AbstractArray} &&
+    !Base.issingletontype(args[end-1])
+end
+
+_sum_pullback(cx, _, args...) = ∇sum(cx, args...)
+
+function ∇sum(cx, kws, ::typeof(sum), f, xs)
+  y, back = ∇sum(cx, f, xs, kws.dims)
+  return y, kw_pullback(back)
+end
+
+function ∇sum(cx, f::F, xs, dims=:) where F
+  # A comprehension also works for row vectors, where map would adjoint each pair.
+  ys_and_backs = [_pullback(cx, f, x) for x in xs]
+  function sum_back(Δ)
+    dy = _unthunk(Δ)
+    ds = dims isa Colon ? map(yb -> last(yb)(dy), ys_and_backs) :
+      broadcast((yb, d) -> last(yb)(d), ys_and_backs, dy)
+    df = unbuffer(mapfoldl(StaticGetter{1}(), accum!!, ds; init=nothing))
+    dxs = map(_unthunk ∘ StaticGetter{2}(), ds)
+    return (nothing, df, _project(xs, dxs))
+  end
+  sum_back(::Nothing) = nothing
+  return sum(first, ys_and_backs; dims), sum_back
+end
+
 function _pullback(cx::AContext, ::typeof(prod), f, xs::AbstractArray)
   return _pullback(cx, (f, xs) -> prod(f.(xs)), f, xs)
 end
@@ -435,6 +468,20 @@ end
 # otherwise be differentiated element by element, with a quadratic cost (#1691).
 # Other operators keep using the generic path.
 const ArrayOrGenerator = Union{AbstractArray, Base.Generator{<:AbstractArray}}
+
+# Keep the two generators lazy and accumulate their captures in the map pullback (#1487).
+function _pullback(cx::AContext, ::typeof(mapreduce), f, ::typeof(+),
+                   g::Base.Generator{<:AbstractVector}, h::Base.Generator{<:AbstractVector})
+  (isempty(g.iter) || isempty(h.iter)) && return mapreduce(f, +, g, h), _ -> nothing
+  return _pullback(cx, _mapreduce_generators, f, +, g, h)
+end
+
+function _mapreduce_generators(f, op, g, h)
+  gf, hf = g.f, h.f
+  ys = map((i, j) -> f(gf(i), hf(j)), g.iter, h.iter)
+  # The foldl rule needs two inputs. Base widens a lone Bool to Int.
+  return length(ys) == 1 ? Base.reduce_first(op, only(ys)) : foldl(op, ys)
+end
 
 for (op, red) in ((:+, :sum), (:*, :prod))
   @eval begin

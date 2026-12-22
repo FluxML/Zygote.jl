@@ -14,6 +14,7 @@ testsuite = find_tests(@__DIR__)
 delete!(testsuite, "gradcheck_testsetup")
 delete!(testsuite, "lib/array")
 delete!(testsuite, "lib/base")
+delete!(testsuite, "lib/indexing")
 delete!(testsuite, "lib/lib")
 delete!(testsuite, "lib/number")
 

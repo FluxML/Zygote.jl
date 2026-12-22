@@ -24,6 +24,15 @@ import LogExpFunctions
   @test gradtest(-, A)
 end
 
+@testset "number read from an array given to a rule" begin
+  # rules need an array that BLAS or FFTW takes
+  X = randn(ComplexF64, 3, 4)
+  w = [cispi(-(l - 1) / 2) for _ in 1:3, l in 1:4]
+  @test gradient(X -> abs2(fft(X)[1, 2]), X)[1] ≈ 2 .* sum(w .* X) .* conj.(w)
+  A, B = randn(3, 4), randn(4, 2)
+  @test gradient(A -> (A * B)[2, 1], A)[1] ≈ [0 1 0]' * B[:, 1]'
+end
+
 @testset "AbstractFFTs" begin
 
   # Eventually these rules and tests will be moved to AbstractFFTs.jl
@@ -51,7 +60,7 @@ end
       # same for the inverse
       @test gradient((X̂)->real.(fft(ifft(X̂))[i, j]), X̂)[1] ≈ indicateMat
       # same for rfft(irfft)
-      @test_broken gradient((X)->real.(irfft(rfft(X), size(X,1)))[i, j], X)[1] ≈ real.(indicateMat)
+      @test gradient((X)->real.(irfft(rfft(X), size(X,1)))[i, j], X)[1] ≈ real.(indicateMat)
       # rfft isn't actually surjective, so rfft(irfft) can't really be tested this way.
 
       # the gradients are actually just evaluating the inverse transform on the

@@ -1,0 +1,189 @@
+using ChainRulesCore: AbstractThunk, ProjectTo
+using FillArrays: Fill
+using JLArrays: JLArray
+using LinearAlgebra: dot
+using NNlib: NNlib  # for `NNlib.scatter!` on a GPU
+import ForwardDiff
+
+@testset "indexing.jl" begin
+  # `dx[inds...] .+= dy`, one element at a time
+  function addindex_reference(dx, dy, inds)
+    dx = copy(dx)
+    for (I, d) in zip(CartesianIndices(dx)[inds...], dy)
+      dx[I] += d
+    end
+    return dx
+  end
+
+  C(i...) = CartesianIndex(i...)
+  cases = [
+    ((6,), (2:4,)), ((6,), (6:-2:1,)), ((6,), ([1, 3, 3, 6],)), ((6,), (Int32[1 2; 1 2],)), ((6,), (Int[],)),
+    ((6,), (Bool[1, 0, 0, 1, 1, 0],)), ((), ([1, 1],)), ((3,), (:, :, [1, 1])),
+    ((4, 5), (:,)), ((4, 5), (:, 3)), ((4, 5), (3, :)), ((4, 5), (2:3, 1:2:5)), ((4, 5), ([1, 20, 1],)),
+    ((4, 5), (:, [5, 1, 5])), ((4, 5), ([4, 1, 4], :)), ((4, 5), ([4, 1, 4], [2, 2])), ((4, 5), (2, [1, 1, 4])),
+    ((4, 5), (2:3, [1, 1, 4])), ((4, 5), (:, [1 5; 1 2])), ((4, 5), (:, [true, false, true, false, true])),
+    ((4, 5), ([C(1, 2), C(4, 5), C(1, 2)],)), ((4, 5), (isodd.(reshape(1:20, 4, 5)),)),
+    ((3, 4, 2), (:, :, [2, 2])), ((3, 4, 2), (:, [1, 1, 4], :)), ((3, 4, 2), ([1, 1], 2, [2, 2, 1])),
+    ((3, 4, 2), (:, [C(1, 2), C(4, 1), C(1, 2)])), ((3, 4, 1), (:, [4, 4])),
+  ]
+
+  @testset "addindex! at $(inds) of $(sz)" for (sz, inds) in cases
+    dx = rand(Float64, sz)
+    dy = rand(Float64, size(dx[inds...]))
+    dx_ref = addindex_reference(dx, dy, inds)
+    @test Zygote.addindex!(copy(dx), dy, to_indices(dx, inds)) ≈ dx_ref
+    x = JLArray(dx)
+    @test Array(Zygote.addindex!(x, JLArray(dy), Zygote.device_indices(x, inds))) ≈ dx_ref
+    # of `dx[inds...][end]`
+    isempty(dy) && continue
+    t = Zygote.index_cotangent(dy, ProjectTo(1.0), 1.0, (length(dy),))
+    t = Zygote.index_cotangent(dx, ProjectTo(dy), t, to_indices(dx, inds))
+    @test Zygote.unthunk_tangent(t) == addindex_reference(zero(dx), eachindex(dy) .== length(dy), inds)
+  end
+
+  @testset "scatter_add! of $T" for T in (Float16, ComplexF32, ForwardDiff.Dual{Nothing,Float32,2})
+    dx, dy = zeros(T, 3, 4), rand(1:9, 3, 3) .* oneunit(T)
+    for inds in ((:, [4, 1, 4]), ([2, 1, 2], 1:3))
+      dx_ref = addindex_reference(dx, dy, inds)
+      device_inds = Zygote.device_indices(JLArray(dx), inds)
+      @test Array(Zygote.scatter_add!(JLArray(dx), JLArray(dy), device_inds...)) == dx_ref
+      # without NNlib
+      @test Array(invoke(Zygote.scatter_add!, Tuple{Any,Any,Vararg}, JLArray(dx), JLArray(dy), device_inds...)) == dx_ref
+    end
+  end
+
+  @testset "gradient" begin
+    # the cotangent of `y` is `reshape(Δ', size(y))`, which is not an `AnyGPUArray`
+    nested(y) = sum(abs2, reshape(y, 3, :)' .* 2)
+    f(x, i) = sum(abs2, x[:, i]) + sum(x[i, 2:3]) + sum(view(x, :, 1) .* x[:, 2]) + sum(abs2, x) +
+      nested(x[:, i]) + nested(x[:, 1:2])
+    x, i = rand(3, 3), [3, 1, 3]
+    g = ForwardDiff.gradient(x -> f(x, i), x)
+    @testset "$(nameof(typeof(x)))" for x in (x, view([x; x], 1:3, :), Matrix(x')', JLArray(x))
+      @test Array(@inferred(gradient(f, x, i))[1]) ≈ g
+      @test Array(gradient(x -> sum(abs2, x[x .> 0.5]), x)[1]) ≈ 2 .* Array(x) .* (Array(x) .> 0.5)
+    end
+    @testset "sum of nested wrappers" for f in (x -> nested(x) + nested(x), x -> nested(x) + nested(x) + sum(x[:, 1]))
+      @test Array(gradient(f, JLArray(x))[1]) ≈ gradient(f, x)[1]
+    end
+    f3(x) = sum(x[:, i] .^ 3) * x[2]
+    @test Zygote.hessian_reverse(f3, x) ≈ ForwardDiff.hessian(f3, x)
+  end
+
+  @testset "numbers" begin
+    @test gradient(x -> x[5], ones(2, 3)) == ([0 0 1; 0 0 0],)
+    @test gradient(x -> x[1, 2, 1] * x[1], [1 2; 3 4]) == ([2 1; 0 0],)
+    @test gradient(x -> x[1] + sum(x[1:2]) + x[1, 2], [1.0 3.0; 2.0 4.0]) == ([2 1; 1 0],)
+    @test gradient(x -> view(x, 2)[]^2, [1.0, 3.0]) == ([0, 6],)
+    @test gradient(x -> x[2:3][2] + x'[:, 1:2][2], [1.0, 2.0, 3.0]) == ([0, 1, 1],)
+    @test gradient(x -> sum(x[1:2] .* 2.0), [true, false]) == (nothing,)
+  end
+
+  @testset "scalar indexing of Fill (#863)" begin
+    for f in (x -> x[2], x -> sum(view(x, 2)))
+      dx = only(gradient(f, Fill(3, 10_000)))
+      @test dx isa Zygote.ChainRules.OneElement
+      @test dx[1:3] == [0, 1, 0]
+    end
+    x = Fill(2.0, (-1:1,))
+    for i in (-1, 1)
+      dx = only(gradient(x -> x[i]^2, x))
+      @test axes(dx) == axes(x)
+      @test dx[i] == 4
+    end
+    @test only(gradient(x -> x[-1:0][2], x))[0] == 1
+    f(t) = Fill(t, 8)[2]^2
+    @test gradient(f, 3.0) == (6.0,)
+    @test gradient(t -> only(gradient(f, t)), 3.0) == (2.0,)
+  end
+
+  @testset "cotangents with `nothing`s" begin
+    _, back = pullback(getindex, zeros(3), [1, 1, 3])
+    @test back(Any[1.0, 2.0, nothing]) == back((1.0, 2.0, nothing)) == ([3, 0, 0], nothing)
+    @test back(nothing) === nothing
+    @test back(Any[nothing, nothing, nothing]) === (nothing, nothing)
+    @test_throws DimensionMismatch back([1.0, 2.0])
+    @test gradient(x -> foldl(*, (x[2:3]...,)), [2.0, 3.0, 4.0]) == ([0, 4, 3],)
+  end
+
+  @testset "indices mutated after the forward pass" begin
+    i, mask = [1, 2], [true, false, false]
+    _, back = pullback(getindex, ones(3), i)
+    _, back_mask = pullback(getindex, ones(3), mask)
+    i[1] = 4
+    @test_throws BoundsError back([1.0, 2.0])
+    push!(empty!(i), 1)
+    @test_throws DimensionMismatch back([1.0, 2.0])
+    mask .= true
+    @test_throws DimensionMismatch back_mask([1.0])
+  end
+
+  @testset "GPU vector resized after the forward pass" begin
+    x = JLArray(ones(3))
+    _, back = pullback(getindex, x, [1, 3])
+    resize!(x, 2)
+    @test_throws DimensionMismatch back(JLArray(ones(2)))
+  end
+
+  @testset "in a loop" begin
+    function f_loop(x)
+      s = zero(eltype(x))
+      for j in axes(x, 2)
+        s += sum(abs2, x[:, j]) + x[j, 1] * sum(view(x, j, :))
+      end
+      return s
+    end
+    x = rand(60, 60)
+    @testset "$(nameof(typeof(x)))" for x in (x, view(x, :, :), Matrix(x')')
+      @test gradient(f_loop, x)[1] ≈ ForwardDiff.gradient(f_loop, x)
+      @test @allocated(gradient(f_loop, x)) < 20 * 8 * length(x)  # not an array like `x` per slice
+    end
+
+    # a constant is not given a cotangent, and the type of one doesn't grow
+    index_thunk(dy) = Zygote._pullback(Zygote.Context(), getindex, x, 1:3)[2](dy)[2]
+    @test index_thunk(ones(3)) isa AbstractThunk
+    nested(n) = n == 0 ? ones(3) : Zygote.index_cotangent(ones(3), ProjectTo(ones(3)), nested(n - 1), (1:3,))
+    @test typeof(nested(3)) == typeof(nested(4))
+    shrink(x) = (while length(x) > 1; x = x[2:end]; end; x[1])
+    @test gradient(shrink, ones(20))[1] == [zeros(19); 1]
+
+    # loops and sums of `x[i]` are slow if this isn't inferred
+    b = Zygote.AccumBuffer(zero(x))
+    @test @inferred(Zygote.accum!!(b, index_thunk(ones(3)))) === b
+  end
+
+  @testset "sums with captured arrays (#365)" begin
+    columns(x) = sum(j -> sum(abs2, x[:, j]), axes(x, 2))
+    neighbors(x) = sum(dot(view(x, :, j), view(x, :, j+1)) + x[1, j] for j in 1:size(x, 2)-1)
+    x = rand(32, 128)
+    @test gradient(columns, x)[1] ≈ 2x
+    ref = [zeros(32) x[:, 1:end-1]] + [x[:, 2:end] zeros(32)]
+    ref[1, 1:end-1] .+= 1
+    @test gradient(neighbors, x)[1] ≈ ref
+    @test @allocated(gradient(columns, x)) < 32 * sizeof(x)
+    @test @allocated(gradient(neighbors, x)) < 32 * sizeof(x)
+
+    f(x) = sum(i -> x[i]^2, [1 2; 1 3]; dims=1)
+    y, back = pullback(f, [1., 2., 3.])
+    @test y == [2 13]
+    @test back([2. 3.]) == ([8, 12, 18],)
+    @test back(nothing) == (nothing,)
+  end
+
+  @testset "mapreduce over pairs of views (#1487)" begin
+    x, y = rand(4096), rand(4096)
+    groups = [collect(i:i+31) for i in 1:32:length(x)]
+    push!(groups, [1, 1])
+    loss(x, y) = mapreduce(dot, +, (view(x, i) for i in groups), (view(y, i) for i in groups))
+    counts = [3; ones(Int, length(x)-1)]
+    @test gradient(loss, x, y) == (counts .* y, counts .* x)
+    @test @allocated(gradient(loss, x, y)) < 64 * sizeof(x)
+
+    products(x, y) = mapreduce(*, +, (i for i in x), (j for j in y))
+    a = Int8[10, 10]
+    @test first(pullback(products, a, a)) === products(a, a)
+    @test gradient(products, [2., 3.], [4.]) == ([4., 0.], [2.])
+    comparisons(x, y) = mapreduce(>, +, (i for i in x), (j for j in y))
+    @test first(pullback(comparisons, [2.], [1.])) === 1
+  end
+end

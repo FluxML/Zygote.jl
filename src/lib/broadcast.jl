@@ -973,7 +973,8 @@ using GPUArraysCore  # replaces @require CUDA block, weird indenting to preserve
   # Wrapped GPU arrays (`Transpose`, `Adjoint`, views, ...) already broadcast on
   # the device, so they are not copied (#1676).
   _gpu_like(ref::AnyGPUArray, y::AnyGPUArray) = y
-  _gpu_like(ref::AnyGPUArray, y::AbstractArray) = copyto!(similar(ref, eltype(y), size(y)), collect(y))
+  _gpu_like(ref::AnyGPUArray, y::AbstractArray) =
+    _on_gpu(y) ? y : copyto!(similar(ref, eltype(y), size(y)), collect(y))
   # `collect(y)` would build an n×n host matrix for the `tr` adjoint; build it on the device.
   function _gpu_like(ref::AnyGPUArray, y::Diagonal{<:Any,<:AbstractFill})
     z = fill!(similar(ref, eltype(y), size(y)), zero(eltype(y)))
@@ -981,5 +982,13 @@ using GPUArraysCore  # replaces @require CUDA block, weird indenting to preserve
     return z
   end
   accum(x::AnyGPUArray, y::AnyGPUArray) = Base.broadcast_preserving_zero_d(accum, x, y)
-  accum(x::AnyGPUArray, y::AbstractArray) = accum(x, _gpu_like(x, y))
-  accum(x::AbstractArray, y::AnyGPUArray) = accum(_gpu_like(y, x), y)
+  accum(x::AnyGPUArray, y::AbstractArray) = Base.broadcast_preserving_zero_d(accum, x, _gpu_like(x, y))
+  accum(x::AbstractArray, y::AnyGPUArray) = Base.broadcast_preserving_zero_d(accum, _gpu_like(y, x), y)
+
+  # Behind some nested wrappers, as in `vec(x')`, a GPU array is not an `AnyGPUArray`: `map`,
+  # `collect`, and broadcasts without another GPU array would then read it from the host.
+  _on_gpu(x) = false
+  _on_gpu(x::AbstractArray) = x isa AnyGPUArray || (!(parent(x) isa typeof(x)) && _on_gpu(parent(x)))
+
+  # Such an array without its wrappers, and any other as it is
+  _flat_gpu(x) = x isa AnyGPUArray || !_on_gpu(x) ? x : (similar(x, eltype(x), size(x)) .= x)
