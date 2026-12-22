@@ -1,0 +1,181 @@
+# Gradients of `x[inds...]` and `view(x, inds...)`, for arrays of numbers on the CPU or a GPU.
+# Other arrays use the rules of ChainRules, which are slower: on a GPU, they copy the whole
+# gradient to the host and back when `inds` has an array (#1776).
+
+using GPUArraysCore: AbstractGPUArray, AnyGPUArray
+
+const HostArray{T} = Union{Array{T},SubArray{T,<:Any,<:Array},
+  LinearAlgebra.Adjoint{T,<:Array},LinearAlgebra.Transpose{T,<:Array}}
+
+"""
+    IndexCotangent(x, project, dy, inds)
+
+The function of a `Thunk` of the cotangent of `x`, given that of `x[inds...]`, `dy`, itself
+maybe a thunk, which `project` standardises. It is not evaluated if `x` is constant, nor by
+`accum!!`, which adds it to a buffer in place: indexing `x` in a loop would otherwise
+make an array of the size of `x` at each step.
+"""
+struct IndexCotangent{X,P,D,I<:Tuple}
+  x::X
+  project::P
+  dy::D
+  inds::I  # from `to_indices`
+end
+
+const IndexThunk = Thunk{<:IndexCotangent}
+
+# The cotangent of a number read from an array, or a thunk that may be one of an array
+const IndexedCotangent = Union{IndexThunk,ChainRules.OneElement}
+
+function (c::IndexCotangent)()
+  dy = slice_cotangent(c)
+  return dy isa AbstractZero ? dy : index_adjoint(c.x, dy, c.inds)
+end
+
+function slice_cotangent(c::IndexCotangent)
+  dy = _numbers(wrap_chainrules_input(_unthunk(c.dy)))
+  # `project` converts other elements with `map`
+  return c.project(eltype(dy) <: float(eltype(c.x)) ? dy : _flat_gpu(dy))
+end
+
+# A tuple, or an array which had `nothing`s, as an array of numbers
+_numbers(dy) = dy
+_numbers(dy::AbstractArray{<:Number}) = dy
+_numbers(dy::AbstractArray{<:AbstractZero}) = dy
+_numbers(dy::Union{AbstractArray,ChainRulesCore.Tangent{<:Any,<:Tuple}}) = [d isa AbstractZero ? false : d for d in dy]
+
+# Always a new array
+function index_adjoint(x, dy, inds)
+  dx = fill!(similar(x, eltype(dy), axes(x)), zero(eltype(dy)))
+  return ProjectTo(x)(addindex!(dx, dy, inds))
+end
+
+for f in (:getindex, :view)
+  back = Symbol(f, :_pullback)
+  @eval @inline function _pullback(::AContext, ::typeof($f), x::Union{HostArray{<:Number},AnyGPUArray{<:Number}}, inds::Vararg{Any,N}) where {N}
+    y, plain_inds = index_primal($f, x, inds)
+    project = ProjectTo(y)
+    function $back(Δ)
+      dx = index_cotangent(x, project, wrap_chainrules_input(Δ), plain_inds)
+      return dx === nothing ? nothing : (nothing, dx, ntuple(Returns(nothing), Val(N))...)
+    end
+    return y, $back
+  end
+end
+
+index_primal(f, x, inds) = f(x, inds...), to_indices(x, inds)
+
+function index_primal(f, x::AnyGPUArray, inds)
+  device_inds = device_indices(x, inds)
+  return (@inbounds f(x, device_inds...)), device_inds
+end
+
+# Index arrays on the host are checked there, as doing it on the device waits for it, and
+# copied to the device once for both passes.
+function device_indices(x, inds)
+  plain_inds = to_indices(x, inds)
+  is_mask_of(x, inds...) || checkbounds(x, plain_inds...)
+  return map(i -> device_index(x, i), plain_inds)
+end
+ChainRulesCore.@non_differentiable device_indices(::Any, ::Any)
+
+is_mask_of(x, inds...) = false
+is_mask_of(x, mask::AbstractArray{Bool}) = axes(mask) == axes(x)
+
+device_index(x, i) = isbits(i) ? i : copyto!(similar(x, eltype(i), size(i)), convert(Array, i))
+device_index(x, i::AbstractGPUArray) = i
+device_index(x, i::AnyGPUArray) = copy(i)
+
+index_cotangent(x, project, dy, inds) = Thunk(IndexCotangent(x, project, bound_thunk(dy), inds))
+index_cotangent(x, project, ::AbstractZero, inds) = nothing
+index_cotangent(x::HostArray, project::ProjectTo{<:Number}, dy::Number, inds) =
+  ProjectTo(x)(ChainRules.OneElement(project(dy), Tuple(CartesianIndices(x)[inds...]), axes(x)))
+# for arrays of `Bool`s
+index_cotangent(x, ::ProjectTo{<:AbstractZero}, dy, inds) = nothing
+index_cotangent(x, ::ProjectTo{<:AbstractZero}, ::AbstractZero, inds) = nothing
+
+# In a loop, `x = x[2:end]` would nest the types of the thunks, and compile each anew.
+bound_thunk(dy) = dy
+bound_thunk(dy::IndexThunk) = Thunk(deferred(Base.promote_op(dy.f), dy.f, defer_depth(dy) + 1))
+
+defer_depth(t::IndexThunk) = defer_depth(t.f.dy)
+
+# Nested AD evaluates it eagerly, like `defer`.
+function _pullback(::AContext, ::typeof(index_cotangent), x, project, dy, inds)
+  dx = _unthunk(index_cotangent(x, project, dy, inds))
+  project_dy = ProjectTo(dy)
+  function index_cotangent_pullback(Δ)
+    ddx = _unthunk(Δ)
+    (dx === nothing || ddx === nothing) && return nothing
+    return (nothing, nothing, nothing, wrap_chainrules_output(project_dy(ddx[inds...])), nothing)
+  end
+  return dx, index_cotangent_pullback
+end
+
+"""
+    addindex!(dx, dy, inds)
+
+`dx[inds...] .+= dy`, but adding up the elements of `dy` for an index that repeats.
+"""
+addindex!(dx, dy, inds) = ChainRules.∇getindex!(dx, dy, inds...)
+addindex!(dx::Array, dy::Number, inds) = (dx[inds...] += dy; dx)
+addindex!(dx::Array, dy::AbstractArray, ::Tuple{}) = (dx[] += only(dy); dx)
+
+function addindex!(dx::Array, dy::AbstractArray, inds)
+  # Checked again, in case the forward pass was followed by a mutation of `inds`.
+  inds = map(recount, inds)
+  checkbounds(dx, inds...)
+  length(dy) == prod(length, inds) || throw(DimensionMismatch("cannot add an array of size $(size(dy)) at these indices"))
+  dy = IndexStyle(dy) isa IndexLinear ? dy : Array(dy)
+  k = firstindex(dy) - 1
+  for js in Iterators.product(Base.tail(inds)...)
+    addcolumn!(dx, dy, k, first(inds), js)
+    k += length(first(inds))
+  end
+  return dx
+end
+
+recount(i) = i
+recount(i::Base.LogicalIndex) = typeof(i)(i.mask)
+
+@inline function addcolumn!(dx, dy, k, is, js)
+  for i in is
+    k += 1
+    @inbounds dx[i, js...] += dy[k]
+  end
+end
+@inline function addcolumn!(dx, dy, k, is::AbstractUnitRange, js)
+  @simd ivdep for l in 1:length(is)
+    @inbounds dx[is[begin+l-1], js...] += dy[k+l]
+  end
+end
+# Not `@simd`, as scattered stores are slower
+@inline function addcolumn!(dx, dy, k, is::StepRange, js)
+  for l in 1:length(is)
+    @inbounds dx[is[begin+l-1], js...] += dy[k+l]
+  end
+end
+
+function addindex!(dx::AbstractGPUArray, dy, inds)
+  if all(unique_index, inds)
+    view(dx, inds...) .+= isbits(dy) ? dy : _gpu_like(dx, dy)
+  elseif !isempty(dy)
+    src = dy isa AbstractGPUArray{eltype(dx)} ? dy : (similar(dx, size(dy)) .= _gpu_like(dx, dy))
+    scatter_add!(dx, src, inds...)
+  end
+  return dx
+end
+
+unique_index(i) = false
+unique_index(i::Union{Integer,AbstractUnitRange,StepRange}) = true
+
+"""
+    scatter_add!(dx, dy, inds...)
+
+`addindex!` for arrays on a GPU, where the additions for an index that repeats would race.
+This copies `dx` to the host and back. With NNlib loaded, `NNlib.scatter!` adds on the device.
+"""
+scatter_add!(dx, dy, inds...) = ChainRules.∇getindex!(dx, dy, inds...)
+
+# Whether the device can add to the elements of an array atomically
+has_atomic_add(::AbstractGPUArray{T}) where {T} = T <: Union{Float32,Float64}

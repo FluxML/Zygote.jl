@@ -28,6 +28,9 @@ function Random.rand!(rng::CUDA.RNG, A::CuArray{D}) where {D<:Zygote.FwdRevDual}
     return Random.rand!(rng, A, Random.SamplerType{D}())
 end
 
+# NNlib has atomics for 16-bit floats too.
+Zygote.has_atomic_add(::CuArray{<:AbstractFloat}) = true
+
 # Projection onto the sparsity pattern of a `CuSparseMatrixCSC`, mirroring
 # ChainRulesCore's `ProjectTo(::SparseMatrixCSC)` (which keeps gradients of a
 # sparse primal sparse) but doing the gather on the GPU so it works without

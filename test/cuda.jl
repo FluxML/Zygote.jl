@@ -445,6 +445,43 @@ end
   @test_throws ArgumentError gs1 .+ gs4
 end
 
+@testset "getindex and view" begin
+  # the cotangent of `y` is `reshape(Δ', size(y))`, which is not an `AnyGPUArray`
+  nested(y) = sum(abs2, reshape(y, 2, :)' .* 2)
+  slices(x, i) = sum(abs2, x[:, i]) + sum(abs2, x[i, 2:3]) + sum(abs2, view(x, i, i)) + sum(abs2, x[:, 2]) +
+    nested(x[:, i]) + nested(x[:, 1:2]) + nested(x) + nested(x)
+  i = [3, 1, 3]
+  @testset "$T" for T in (Float32, Float16, ComplexF32)
+    x = rand(T, 4, 4)
+    g = gradient(slices, x, i)[1]
+    for i in (i, cu(i))
+      g_gpu = gradient(slices, cu(x), i)[1]
+      @test g_gpu isa CuArray{T}
+      @test collect(g_gpu) ≈ g
+    end
+  end
+
+  x = rand(Float32, 4, 4)
+  mask = x .> 0.5f0
+  @test collect(gradient(x -> sum(abs2, x[mask]), cu(x))[1]) ≈ 2 .* x .* mask
+  @test collect(gradient(x -> sum(abs2, x[x .> 0.5f0]), cu(x))[1]) ≈ 2 .* x .* mask
+  @test_throws BoundsError gradient(x -> sum(x[:, [5]]), cu(x))
+
+  g_gpu = CUDA.allowscalar(() -> gradient(x -> x[2] * x[1, 2], cu(x))[1])
+  @test g_gpu isa CuArray{Float32}
+  @test collect(g_gpu) == gradient(x -> x[2] * x[1, 2], x)[1]
+
+  cubes(x, i) = sum(x[:, i] .^ 3)
+  second(x, i) = gradient(x -> sum(abs2, gradient(cubes, x, i)[1]), x)[1]
+  @test collect(second(cu(x), i)) ≈ second(x, i)
+
+  # in a loop, each slice is added in place
+  loop(x) = (s = 0f0; for j in axes(x, 2); s += sum(abs2, x[:, [j, j]]); end; s)
+  x = CUDA.rand(Float32, 100, 100)
+  @test gradient(loop, x)[1] ≈ 4 .* x
+  @test CUDA.@allocated(gradient(loop, x)) < 20 * sizeof(x)
+end
+
 @testset "vcat scalar indexing" begin
   r = cu(rand(Float32, 3))
   grads = (cu(ones(Float32, 3)), 1.f0)

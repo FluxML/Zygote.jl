@@ -178,6 +178,8 @@ end
 @inline wrap_chainrules_input(dx::Ref) = wrap_chainrules_input(dx[])
 # For arrays, whitelist the safe ones, but always look inside Any[]:
 @inline wrap_chainrules_input(dxs::AbstractArray{<:Number}) = dxs
+# From `x[i]`, which rules may pass to BLAS or an FFT
+@inline wrap_chainrules_input(dx::ChainRules.OneElement{<:Number}) = _dense(dx)
 @inline wrap_chainrules_input(dxs::AbstractArray{<:AbstractArray{<:Number}}) = dxs
 @inline wrap_chainrules_input(dxs::AbstractArray{<:Union{Nothing,T}}) where T <: Number = map(x -> x === nothing ? zero(T) : x, dxs)
 @inline wrap_chainrules_input(dxs::AbstractArray) = map(wrap_chainrules_input, dxs)

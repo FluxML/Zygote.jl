@@ -191,8 +191,10 @@ accum(x::AbstractThunk, y::Number) = defer(accum, x, y)
 
 # In-place accumulation (#365)
 
+const BufferArray = Union{Array{<:Number},AbstractGPUArray{<:Number}}
+
 """
-    AccumBuffer(data::Array)
+    AccumBuffer(data::Union{Array,AbstractGPUArray})
 
 A cotangent array allocated by `accum!!`, and referenced by nothing but the sum
 being accumulated, so that further cotangents can be added into it in place. Otherwise
@@ -201,7 +203,7 @@ each `x[i]` in a loop would copy the whole cotangent of `x`.
 The reverse pass uses each partial sum once, and calls `unbuffer` on it before
 handing it to a pullback or returning it, so the buffer never escapes.
 """
-struct AccumBuffer{A<:Array{<:Number}}
+struct AccumBuffer{A<:BufferArray}
   data::A
 end
 
@@ -223,8 +225,9 @@ accum!!(::Nothing, y) = y
 accum!!(::Nothing, ::Nothing) = nothing
 
 accum!!(x::Union{AbstractArray,AbstractThunk}, y::Union{AbstractArray,AbstractThunk}) =
-  _buffer(_unthunk(x), _unthunk(y))
-accum!!(x::AbstractThunk, y::AbstractThunk) = defer(_buffer, x, y)
+  x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : _buffer(_unthunk(x), _unthunk(y))
+accum!!(x::AbstractThunk, y::AbstractThunk) =
+  x isa IndexThunk || y isa IndexThunk ? _accum_indexed(x, y) : defer(_buffer, x, y)
 accum!!(x::DeferredThunk, y::DeferredThunk) = defer(accum, x, y)
 
 accum!!(x::AccumBuffer, y) = _add!!(x, y)
@@ -250,28 +253,65 @@ function accum!!(x, y, zs...)
       return :(accum($(args...)))
     keep = findall(!isequal(Nothing), types)
     length(keep) < length(args) && return :(accum!!($(args[keep]...)))
-    all(T -> T <: AbstractThunk, types) && return :(defer(_buffer, $(args...)))
-    all(T -> T <: Union{AbstractArray,AbstractThunk}, types) &&
-      return :(_buffer($([:(_unthunk($a)) for a in args]...)))
-    ex = :(accum!!(x, y))
-    for i in 1:length(zs)
-      ex = :(accum!!($ex, zs[$i]))
+    if any(T -> T <: IndexedCotangent, types)
+      # to add each in place: first any buffer, last what is cheap to add to one
+      if all(T -> T <: Union{AbstractArray,AbstractThunk,AccumBuffer}, types)
+        args = args[sortperm(types; by = T -> T <: AccumBuffer ? 1 : T <: IndexedCotangent ? 3 : 2)]
+      end
+    else
+      all(T -> T <: AbstractThunk, types) && return :(defer(_buffer, $(args...)))
+      all(T -> T <: Union{AbstractArray,AbstractThunk}, types) &&
+        return :(_buffer($([:(_unthunk($a)) for a in args]...)))
     end
-    ex
+    foldl((ex, a) -> :(accum!!($ex, $a)), args)
   else
     accum!!(accum!!(x, y), zs...)
   end
 end
 
 # `accum` of arrays broadcasts into a fresh array, which can then be owned.
-function _buffer(xs...)
-  z = accum(xs...)
-  z isa Array{<:Number} && !any(x -> _mightalias(z, x), xs) ? AccumBuffer(z) : z
+function _buffer(x, ys...)
+  z = accum(any(y -> y isa AnyGPUArray, ys) ? x : _flat_gpu(x), ys...)
+  z isa BufferArray && !any(y -> _mightalias(z, y), (x, ys...)) ? AccumBuffer(z) : z
 end
 _mightalias(z, x) = x isa AbstractArray && Base.mightalias(z, x)
 
+# The cotangent of `x[inds...]` is added in place, to an array made from the other one or itself.
+_accum_indexed(x::IndexedCotangent, y) = _accum_indexed(y, x)
+_accum_indexed(x::IndexedCotangent, y::IndexedCotangent) = _add!!(_own(x), y)
+function _accum_indexed(x, y::IndexedCotangent)
+  b = _own(x)
+  return b isa AccumBuffer ? _add!!(b, y) : _add!!(_own(y), b)
+end
+
+# `x` in a new array, if it can be a buffer
+_own(x) = x
+_own(x::AbstractThunk) = _own(_unthunk(x))
+_own(x::BufferArray) = AccumBuffer(copy(x))
+_own(x::ChainRules.OneElement) = _own_new(_dense(x))
+_own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
+_own_new(x) = x isa BufferArray ? AccumBuffer(x) : x
+
+function _dense(x::ChainRules.OneElement{T}) where {T}
+  dx = fill!(similar(Array{T}, axes(x)), zero(T))
+  dx[x.ind...] = x.val
+  return dx
+end
+
+_add!!(x, y) = accum(x, _unthunk(y))
 _add!!(b::AccumBuffer, ::Nothing) = b
 _add!!(b::AccumBuffer, y::AbstractThunk) = _add!!(b, _unthunk(y))
+function _add!!(b::AccumBuffer, y::IndexThunk)
+  dx, c = b.data, y.f
+  dy = slice_cotangent(c)
+  dy isa AbstractZero && return b
+  if axes(dx) == axes(c.x) && promote_type(eltype(dx), eltype(dy)) == eltype(dx) &&
+     (dx isa AbstractGPUArray) == (c.x isa AnyGPUArray) && ProjectTo(c.x) isa ProjectTo{AbstractArray}
+    addindex!(dx, dy, c.inds)
+    return b
+  end
+  return _buffer(dx, index_adjoint(c.x, dy, c.inds))
+end
 _add!!(b::AccumBuffer, y) = accum(b.data, y)
 function _add!!(b::AccumBuffer, y::AbstractArray)
   x = b.data
@@ -283,6 +323,13 @@ function _add!!(b::AccumBuffer, y::AbstractArray)
     return b
   end
   return _buffer(x, y)
+end
+function _add!!(b::AccumBuffer{<:AbstractGPUArray{<:Number}}, y::AbstractArray)
+  x = b.data
+  _on_gpu(y) && axes(x) == axes(y) && promote_type(eltype(x), eltype(y)) == eltype(x) ||
+    return _buffer(x, y)
+  x .+= y
+  return b
 end
 
 # Nested AD differentiates the reverse pass, so must not see the mutation.

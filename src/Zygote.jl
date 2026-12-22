@@ -39,6 +39,7 @@ include("compiler/interface.jl")
 include("compiler/show.jl")
 
 include("lib/grad.jl")
+include("lib/indexing.jl")
 include("lib/lib.jl")
 include("lib/plumbing.jl")
 include("lib/literal_getproperty.jl")
