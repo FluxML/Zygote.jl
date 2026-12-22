@@ -279,6 +279,14 @@ using LogExpFunctions: logaddexp
         @test gradient(late_rule, 1.0) == (100.0,)
         @test gradient(late_rule_outer, 1.0) == (100.0,)
         @test gradient(late_configured_rule, 1.0) == (100.0,)
+
+        a = 2.0
+        scale(x) = a * x
+        sum_scale(x) = sum(scale, x)
+        @test gradient(sum_scale, [1.0]) == ([2.0],)
+        ChainRulesCore.rrule(::ZygoteRuleConfig, ::typeof(sum), ::typeof(scale), x::AbstractArray) =
+            sum(scale, x), Δ -> (NoTangent(), NoTangent(), fill(100Δ, size(x)))
+        @test gradient(sum_scale, [1.0]) == ([100.0],)
     end
 
     # issue #1204

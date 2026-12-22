@@ -1,6 +1,7 @@
 using ChainRulesCore: AbstractThunk, ProjectTo
 using FillArrays: Fill
 using JLArrays: JLArray
+using LinearAlgebra: dot
 using NNlib: NNlib  # for `NNlib.scatter!` on a GPU
 import ForwardDiff
 
@@ -125,5 +126,23 @@ import ForwardDiff
     @test typeof(nested(3)) == typeof(nested(4))
     shrink(x) = (while length(x) > 1; x = x[2:end]; end; x[1])
     @test gradient(shrink, ones(20))[1] == [zeros(19); 1]
+  end
+
+  @testset "sums with captured arrays (#365)" begin
+    columns(x) = sum(j -> sum(abs2, x[:, j]), axes(x, 2))
+    neighbors(x) = sum(dot(view(x, :, j), view(x, :, j+1)) + x[1, j] for j in 1:size(x, 2)-1)
+    x = rand(32, 128)
+    @test gradient(columns, x)[1] ≈ 2x
+    ref = [zeros(32) x[:, 1:end-1]] + [x[:, 2:end] zeros(32)]
+    ref[1, 1:end-1] .+= 1
+    @test gradient(neighbors, x)[1] ≈ ref
+    @test @allocated(gradient(columns, x)) < 32 * sizeof(x)
+    @test @allocated(gradient(neighbors, x)) < 32 * sizeof(x)
+
+    f(x) = sum(i -> x[i]^2, [1 2; 1 3]; dims=1)
+    y, back = pullback(f, [1., 2., 3.])
+    @test y == [2 13]
+    @test back([2. 3.]) == ([8, 12, 18],)
+    @test back(nothing) == (nothing,)
   end
 end

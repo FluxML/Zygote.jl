@@ -25,6 +25,7 @@ Excluding the generic fallback.
 The first return value is `true` if the `rrule` exists, `false` otherwise.
 If it does not, then the second argument is a list of edges to attach to the CodeInfo for a generated function,
 such that if a suitable rule is defined later, the generated function will recompile.
+The third is the selected rule's metadata, or `nothing` if absent or ambiguous.
 """
 function has_chain_rrule(T, world)
   config_T, arg_Ts = Iterators.peel(T.parameters)
@@ -76,7 +77,7 @@ function has_chain_rrule(T, world)
     # using the rrule, so not using more rules wouldn't change anything.
     edges = rrule_m === configured_rrule_m ? (rrule_m.instance,) :
       (configured_rrule_m.instance, rrule_m.instance)
-    return false, edges
+    return false, edges, nothing
   else
     # Either is ambiguous, and we should try to use it, and then error
     # or we are uses a rrule, no need to add any edges for `rrule`, as it will generate 
@@ -84,7 +85,7 @@ function has_chain_rrule(T, world)
     # We also do not need an edge to `no_rrule`, as any time a method is added to `no_rrule`
     # a corresponding method is added to `rrule` (to return `nothing`), thus we will already
     # be revisiting this decision when a new opt-out is added.
-    return true, ()
+    return true, (), rrule_m
   end
 end
 
@@ -276,7 +277,10 @@ As per [`chain_rrule`](@ref) but with support for kwargs.
 """
 @inline function chain_rrule_kw(config, kwf, kwargs, f, args...)
   y, back = rrule(config, f, args...; kwargs...)
-  zb = zback(back, args)
+  return y, kw_pullback(zback(back, args))
+end
+
+@inline function kw_pullback(zb)
   function kw_zpullback(dy)
     dxs = zb(dy)
     if dxs === nothing  # if dxs is nothing, then all partiaols are nothing
@@ -286,7 +290,7 @@ As per [`chain_rrule`](@ref) but with support for kwargs.
       return (nothing, nothing, dxs...)  # first two nothings are for kwfunc and kwargs
     end
   end
-  return y, kw_zpullback
+  return kw_zpullback
 end
 
 function ChainRulesCore.rrule_via_ad(config::ZygoteRuleConfig, f_args...; kwargs...)

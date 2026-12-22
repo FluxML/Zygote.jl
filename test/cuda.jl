@@ -488,6 +488,9 @@ end
   x = CUDA.rand(Float32, 100, 100)
   @test gradient(loop, x)[1] ≈ 4 .* x
   @test CUDA.@allocated(gradient(loop, x)) < 20 * sizeof(x)
+  columns(x) = sum(sum(abs2, view(x, :, j)) for j in axes(x, 2))
+  @test gradient(columns, x)[1] ≈ 2 .* x
+  @test CUDA.@allocated(gradient(columns, x)) < 20 * sizeof(x)
 end
 
 @testset "vcat scalar indexing" begin

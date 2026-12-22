@@ -427,6 +427,38 @@ end
 
 # Reductions
 
+# The generic sum rule adds closure tangents with `+`, materialising a whole array
+# for each `x[i]` or `view(x, :, i)` captured by the closure (#365).
+function _use_sum_pullback(rule, f, args)
+  rule === nothing && return false
+  f === typeof(sum) || args[1] <: NamedTuple{(:dims,)} || return false
+  return rule.method.module === ChainRules &&
+    rule.method.sig == Tuple{typeof(rrule), RuleConfig{>:HasReverseMode}, typeof(sum), Any, AbstractArray} &&
+    !Base.issingletontype(args[end-1])
+end
+
+_sum_pullback(cx, _, args...) = ∇sum(cx, args...)
+
+function ∇sum(cx, kws, ::typeof(sum), f, xs)
+  y, back = ∇sum(cx, f, xs, kws.dims)
+  return y, kw_pullback(back)
+end
+
+function ∇sum(cx, f::F, xs, dims=:) where F
+  # A comprehension also works for row vectors, where map would adjoint each pair.
+  ys_and_backs = [_pullback(cx, f, x) for x in xs]
+  function sum_back(Δ)
+    dy = _unthunk(Δ)
+    ds = dims isa Colon ? map(yb -> last(yb)(dy), ys_and_backs) :
+      broadcast((yb, d) -> last(yb)(d), ys_and_backs, dy)
+    df = unbuffer(mapfoldl(StaticGetter{1}(), accum!!, ds; init=nothing))
+    dxs = map(_unthunk ∘ StaticGetter{2}(), ds)
+    return (nothing, df, _project(xs, dxs))
+  end
+  sum_back(::Nothing) = nothing
+  return sum(first, ys_and_backs; dims), sum_back
+end
+
 function _pullback(cx::AContext, ::typeof(prod), f, xs::AbstractArray)
   return _pullback(cx, (f, xs) -> prod(f.(xs)), f, xs)
 end

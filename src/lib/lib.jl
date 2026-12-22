@@ -227,7 +227,7 @@ accum!!(::Nothing, ::Nothing) = nothing
 accum!!(x::Union{AbstractArray,AbstractThunk}, y::Union{AbstractArray,AbstractThunk}) =
   x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : _buffer(_unthunk(x), _unthunk(y))
 accum!!(x::AbstractThunk, y::AbstractThunk) =
-  x isa IndexThunk || y isa IndexThunk ? _accum_indexed(x, y) : defer(_buffer, x, y)
+  x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : defer(_buffer, x, y)
 accum!!(x::DeferredThunk, y::DeferredThunk) = defer(accum, x, y)
 
 accum!!(x::AccumBuffer, y) = _add!!(x, y)
@@ -236,11 +236,18 @@ accum!!(x::AccumBuffer, y::AccumBuffer) = _add!!(x, y.data)
 accum!!(x::AccumBuffer, ::Nothing) = x
 accum!!(::Nothing, y::AccumBuffer) = y
 
-@generated function accum!!(x::NamedTuple, y::NamedTuple)
-  fieldnames(y) ⊆ fieldnames(x) || return :(accum(unbuffer(x), unbuffer(y)))
-  grad(field) = field in fieldnames(y) ? :(y.$field) : :nothing
-  Expr(:tuple, [:($f=accum!!(x.$f, $(grad(f)))) for f in fieldnames(x)]...)
+@generated function accum!!(x::NamedTuple, y::NamedTuple, zs::NamedTuple...)
+  types = (x, y, zs...)
+  all(t -> fieldnames(t) ⊆ fieldnames(x), types) ||
+    return :(accum(unbuffer(x), unbuffer(y), map(unbuffer, zs)...))
+  args = (:x, :y, (:(zs[$i]) for i in 1:length(zs))...)
+  terms(f) = [:($a.$f) for (a, t) in zip(args, types) if f in fieldnames(t) && fieldtype(t, f) !== Nothing]
+  Expr(:tuple, [:($f=accum_field!!($(terms(f)...))) for f in fieldnames(x)]...)
 end
+
+accum_field!!(xs...) = accum!!(xs...)
+accum_field!!(x::SingleIndexCotangent, y::SingleIndexCotangent, zs::SingleIndexCotangent...) =
+  Thunk(IndexSum((x, y, zs...)))
 
 # Unrolled like `accum(x, y, zs...)`, which it defers to when nothing can be buffered
 # (keeping its position-wise accumulation of tuples). Without a buffer to add into,
@@ -290,6 +297,8 @@ _own(x::AbstractThunk) = _own(_unthunk(x))
 _own(x::BufferArray) = AccumBuffer(copy(x))
 _own(x::ChainRules.OneElement) = _own_new(_dense(x))
 _own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
+_own(t::IndexSumThunk) = _own(t.f)
+_own(s::IndexSum) = foldl(_add!!, Base.tail(s.terms); init=_own(first(s.terms)))
 _own_new(x) = x isa BufferArray ? AccumBuffer(x) : x
 
 function _dense(x::ChainRules.OneElement{T}) where {T}
@@ -301,6 +310,7 @@ end
 _add!!(x, y) = accum(x, _unthunk(y))
 _add!!(b::AccumBuffer, ::Nothing) = b
 _add!!(b::AccumBuffer, y::AbstractThunk) = _add!!(b, _unthunk(y))
+_add!!(b::AccumBuffer, y::IndexSumThunk) = foldl(_add!!, y.f.terms; init=b)
 function _add!!(b::AccumBuffer, y::IndexThunk)
   dx, c = b.data, y.f
   dy = slice_cotangent(c)

@@ -25,8 +25,17 @@ end
 
 const IndexThunk = Thunk{<:IndexCotangent}
 
-# The cotangent of a number read from an array, or a thunk that may be one of an array
-const IndexedCotangent = Union{IndexThunk,ChainRules.OneElement}
+const SingleIndexCotangent = Union{IndexThunk,ChainRules.OneElement}
+
+# Keep the reads in `sum(i -> x[i] * x[i+1], ...)` sparse until the closure's
+# cotangents are combined. Only group single reads so the type cannot grow in loops.
+struct IndexSum{T<:Tuple{Vararg{SingleIndexCotangent}}}
+  terms::T
+end
+const IndexSumThunk = Thunk{<:IndexSum}
+const IndexedCotangent = Union{SingleIndexCotangent,IndexSumThunk}
+
+(s::IndexSum)() = unbuffer(_own(s))
 
 function (c::IndexCotangent)()
   dy = slice_cotangent(c)
@@ -116,9 +125,10 @@ index_cotangent(x, ::ProjectTo{<:AbstractZero}, ::AbstractZero, inds) = nothing
 
 # In a loop, `x = x[2:end]` would nest the types of the thunks, and compile each anew.
 bound_thunk(dy) = dy
-bound_thunk(dy::IndexThunk) = Thunk(deferred(Base.promote_op(dy.f), dy.f, defer_depth(dy) + 1))
+bound_thunk(dy::Union{IndexThunk,IndexSumThunk}) = Thunk(deferred(Base.promote_op(dy.f), dy.f, defer_depth(dy) + 1))
 
 defer_depth(t::IndexThunk) = defer_depth(t.f.dy)
+defer_depth(t::IndexSumThunk) = maximum(defer_depth, t.f.terms)
 
 # Nested AD evaluates it eagerly, like `defer`.
 function _pullback(::AContext, ::typeof(index_cotangent), x, project, dy, inds)

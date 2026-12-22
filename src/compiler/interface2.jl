@@ -26,7 +26,13 @@ function _generate_pullback(ctx, world, f, args...)
     chain_rrule_f = :chain_rrule
   end
 
-  hascr, cr_edges = has_chain_rrule(cr_T, world)
+  hascr, cr_edges, rule = has_chain_rrule(cr_T, world)
+  if cr_T.parameters[2] === typeof(sum) && _use_sum_pullback(rule, f, args)
+    # Bypass only the generic rule. A later custom rule must invalidate this choice.
+    m = IRTools.meta(Tuple{typeof(_sum_pullback), ctx, f, args...}; world)
+    edge!(m, rule.instance)
+    return m.code
+  end
   hascr && return :($chain_rrule_f(ZygoteRuleConfig(ctx), f, args...))
 
   # No ChainRule, going to have to work it out.
