@@ -469,6 +469,20 @@ end
 # Other operators keep using the generic path.
 const ArrayOrGenerator = Union{AbstractArray, Base.Generator{<:AbstractArray}}
 
+# Keep the two generators lazy and accumulate their captures in the map pullback (#1487).
+function _pullback(cx::AContext, ::typeof(mapreduce), f, ::typeof(+),
+                   g::Base.Generator{<:AbstractVector}, h::Base.Generator{<:AbstractVector})
+  (isempty(g.iter) || isempty(h.iter)) && return mapreduce(f, +, g, h), _ -> nothing
+  return _pullback(cx, _mapreduce_generators, f, +, g, h)
+end
+
+function _mapreduce_generators(f, op, g, h)
+  gf, hf = g.f, h.f
+  ys = map((i, j) -> f(gf(i), hf(j)), g.iter, h.iter)
+  # Match Base's left fold without widening small integers as sum would.
+  return length(ys) == 1 ? only(ys) : foldl(op, ys)
+end
+
 for (op, red) in ((:+, :sum), (:*, :prod))
   @eval begin
     function _pullback(cx::AContext, ::typeof(mapreduce), f, ::typeof($op), xs::AbstractArray)

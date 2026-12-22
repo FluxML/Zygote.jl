@@ -145,4 +145,19 @@ import ForwardDiff
     @test back([2. 3.]) == ([8, 12, 18],)
     @test back(nothing) == (nothing,)
   end
+
+  @testset "mapreduce over pairs of views (#1487)" begin
+    x, y = rand(4096), rand(4096)
+    groups = [collect(i:i+31) for i in 1:32:length(x)]
+    push!(groups, [1, 1])
+    loss(x, y) = mapreduce(dot, +, (view(x, i) for i in groups), (view(y, i) for i in groups))
+    counts = [3; ones(Int, length(x)-1)]
+    @test gradient(loss, x, y) == (counts .* y, counts .* x)
+    @test @allocated(gradient(loss, x, y)) < 64 * sizeof(x)
+
+    products(x, y) = mapreduce(*, +, (i for i in x), (j for j in y))
+    a = Int8[10, 10]
+    @test first(pullback(products, a, a)) === products(a, a)
+    @test gradient(products, [2., 3.], [4.]) == ([4., 0.], [2.])
+  end
 end
