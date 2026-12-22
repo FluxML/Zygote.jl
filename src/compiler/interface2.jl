@@ -27,13 +27,19 @@ function _generate_pullback(ctx, world, f, args...)
   end
 
   hascr, cr_edges, rule = has_chain_rrule(cr_T, world)
-  if cr_T.parameters[2] === typeof(sum) && _use_sum_pullback(rule, f, args)
-    # Bypass only the generic rule. A later custom rule must invalidate this choice.
-    m = IRTools.meta(Tuple{typeof(_sum_pullback), ctx, f, args...}; world)
-    edge!(m, rule.instance)
+  if hascr
+    if cr_T.parameters[2] === typeof(sum) && _use_sum_pullback(rule, f, args)
+      impl = _sum_pullback
+    elseif (f === typeof(getindex) || f === typeof(view)) && _use_index_pullback(rule, f, args)
+      impl = _index_pullback
+    else
+      return :($chain_rrule_f(ZygoteRuleConfig(ctx), f, args...))
+    end
+    # Bypass only generic rules. A later custom rule must invalidate this choice.
+    m = IRTools.meta(Tuple{typeof(impl), ctx, f, args...}; world)
+    foreach(e -> edge!(m, e), cr_edges)
     return m.code
   end
-  hascr && return :($chain_rrule_f(ZygoteRuleConfig(ctx), f, args...))
 
   # No ChainRule, going to have to work it out.
   T = Tuple{f,args...}

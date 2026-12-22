@@ -287,6 +287,19 @@ using LogExpFunctions: logaddexp
         ChainRulesCore.rrule(::ZygoteRuleConfig, ::typeof(sum), ::typeof(scale), x::AbstractArray) =
             sum(scale, x), Δ -> (NoTangent(), NoTangent(), fill(100Δ, size(x)))
         @test gradient(sum_scale, [1.0]) == ([100.0],)
+
+        struct FirstIndex end
+        Base.to_index(::FirstIndex) = 1
+        read_first(x) = x[FirstIndex()]
+        view_first(x) = sum(view(x, FirstIndex()))
+        @test gradient(read_first, [1.0]) == ([1.0],)
+        @test gradient(view_first, [1.0]) == ([1.0],)
+        ChainRulesCore.rrule(::typeof(getindex), x::Vector, i::FirstIndex) =
+            x[i], Δ -> (NoTangent(), fill(100Δ, size(x)), NoTangent())
+        ChainRulesCore.rrule(::ZygoteRuleConfig, ::typeof(view), x::Vector, i::FirstIndex) =
+            view(x, i), Δ -> (NoTangent(), fill(200 * only(Δ), size(x)), NoTangent())
+        @test gradient(read_first, [1.0]) == ([100.0],)
+        @test gradient(view_first, [1.0]) == ([200.0],)
     end
 
     # issue #1204

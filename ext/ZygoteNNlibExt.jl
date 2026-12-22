@@ -26,7 +26,10 @@ component_type(::Type{Complex{T}}) where {T} = component_type(T)
 component_type(::Type{<:Dual{<:Any,T}}) where {T} = component_type(T)
 
 # The length of the columns, and the sizes and indices left past them
-split_columns(n, sz, sz_idx, ::Base.Slice, js...) = split_columns(n * sz[1], tail(sz), tail(sz_idx), js...)
+function split_columns(n, sz, sz_idx, i::Base.Slice, js...)
+  # A trailing `:` beyond ndims(dx) spans an implicit singleton dimension.
+  return split_columns(n * length(i), isempty(sz) ? sz : tail(sz), tail(sz_idx), js...)
+end
 split_columns(n, sz, sz_idx, js...) = n, sz, sz_idx, js
 
 linear_index(dx, sz, sz_idx, j::AbstractGPUArray{<:Integer}) = j

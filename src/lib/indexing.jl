@@ -16,7 +16,7 @@ maybe a thunk, which `project` standardises. It is not evaluated if `x` is const
 `accum!!`, which adds it to a buffer in place: indexing `x` in a loop would otherwise
 make an array of the size of `x` at each step.
 """
-struct IndexCotangent{X,P,D,I<:Tuple}
+struct IndexCotangent{X,P,D,I}
   x::X
   project::P
   dy::D
@@ -62,30 +62,52 @@ function index_adjoint(x, dy, inds)
   dx = fill!(similar(x, eltype(dy), axes(x)), zero(eltype(dy)))
   return ProjectTo(x)(addindex!(dx, dy, inds))
 end
+
+# Preserve the indices of offset axes, e.g. Fill(x, (-1:1,)).
+index_coordinates(x) = CartesianIndices(map(Base.IdentityUnitRange, axes(x)))
 index_adjoint(x::HostArray, dy, inds::Tuple{Vararg{Integer}}) =
-  ProjectTo(x)(ChainRules.OneElement(only(dy), Tuple(CartesianIndices(x)[inds...]), axes(x)))
+  ProjectTo(x)(ChainRules.OneElement(only(dy), Tuple(index_coordinates(x)[inds...]), axes(x)))
 
 # Rules may pass it to BLAS or an FFT, so are given an `Array` instead of a `OneElement`.
 wrap_chainrules_input(t::EntryThunk) = wrap_chainrules_input(t.f())
 
-for f in (:getindex, :view)
-  back = Symbol(f, :_pullback)
-  @eval @inline function _pullback(::AContext, ::typeof($f), x::Union{HostArray{<:Number},AnyGPUArray{<:Number}}, inds::Vararg{Any,N}) where {N}
-    y, plain_inds = index_primal($f, x, inds)
-    project = ProjectTo(y)
-    function $back(Δ)
-      dx = index_cotangent(x, project, index_input(Δ), plain_inds)
-      return dx === nothing ? nothing : (nothing, dx, ntuple(Returns(nothing), Val(N))...)
-    end
-    return y, $back
+function _use_index_pullback(rule, f, args)
+  rule === nothing && return false
+  return rule.method.module === ChainRules &&
+    (rule.method.sig == Tuple{typeof(rrule), f, AbstractArray, Vararg} ||
+     rule.method.sig == Tuple{typeof(rrule), typeof(view), AbstractArray, Integer, Vararg{Integer}}) &&
+    args[1] <: Union{HostArray{<:Number},AnyGPUArray{<:Number}}
+end
+
+_index_pullback(_, f, args...) = ∇index(f, args...)
+
+@inline function ∇index(f::F, x, inds::Vararg{Any,N}) where {F,N}
+  y, plain_inds = index_primal(f, x, inds)
+  project = ProjectTo(y)
+  function index_back(Δ)
+    dx = index_cotangent(x, project, index_input(Δ), plain_inds)
+    return dx === nothing ? nothing : (nothing, dx, ntuple(Returns(nothing), Val(N))...)
   end
+  return y, index_back
 end
 
 index_primal(f, x, inds) = f(x, inds...), to_indices(x, inds)
 
+struct GPUIndices{A,I}
+  axes::A
+  inds::I
+end
+
 function index_primal(f, x::AnyGPUArray, inds)
   device_inds = device_indices(x, inds)
-  return (@inbounds f(x, device_inds...)), scatter_indices(f, device_inds, inds)
+  return (@inbounds f(x, device_inds...)), GPUIndices(axes(x), scatter_indices(f, device_inds, inds))
+end
+
+# A vector may have been resized since the forward bounds check.
+checked_indices(x, inds::Tuple) = inds
+function checked_indices(x, saved::GPUIndices)
+  axes(x) == saved.axes || throw(DimensionMismatch("array axes changed since the forward pass"))
+  return saved.inds
 end
 
 # The scatter is unchecked. Save a private copy if the caller can still change
@@ -121,7 +143,7 @@ index_cotangent(x, project, ::AbstractZero, inds) = nothing
 # An entry of `x[inds...]` is one of `x`.
 function index_cotangent(x::HostArray, ::ProjectTo{<:AbstractArray}, dy::EntryThunk, inds)
   c = dy.f
-  I = @inbounds view(CartesianIndices(x), map(recount, inds)...)
+  I = @inbounds view(index_coordinates(x), map(recount, inds)...)
   return Thunk(IndexCotangent(x, c.project, c.dy, Tuple(I[c.inds...])))
 end
 # for arrays of `Bool`s
@@ -142,7 +164,8 @@ function _pullback(::AContext, ::typeof(index_cotangent), x, project, dy, inds)
   function index_cotangent_pullback(Δ)
     ddx = _unthunk(Δ)
     (dx === nothing || ddx === nothing) && return nothing
-    return (nothing, nothing, nothing, wrap_chainrules_output(project_dy(ddx[inds...])), nothing)
+    ddy = ddx[checked_indices(ddx, inds)...]
+    return (nothing, nothing, nothing, wrap_chainrules_output(project_dy(ddy)), nothing)
   end
   return dx, index_cotangent_pullback
 end
@@ -192,6 +215,7 @@ end
 end
 
 function addindex!(dx::AbstractGPUArray, dy, inds)
+  inds = checked_indices(dx, inds)
   if all(unique_index, inds)
     view(dx, inds...) .+= isbits(dy) ? dy : _gpu_like(dx, dy)
   elseif !isempty(dy)

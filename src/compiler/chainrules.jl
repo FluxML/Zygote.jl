@@ -23,8 +23,8 @@ _is_rrule_redispatcher(m::Method) = m.sig == Tuple{typeof(rrule), RuleConfig, Va
 For a type-tuple `T` e.g. `Tuple{typeof(f), Int, Float64}`, checks if there is a `rrule` defined for it.
 Excluding the generic fallback.
 The first return value is `true` if the `rrule` exists, `false` otherwise.
-If it does not, then the second argument is a list of edges to attach to the CodeInfo for a generated function,
-such that if a suitable rule is defined later, the generated function will recompile.
+The second is a list of edges to attach when the generated function bypasses `rrule`,
+so that defining a more specific rule later triggers recompilation.
 The third is the selected rule's metadata, or `nothing` if absent or ambiguous.
 """
 function has_chain_rrule(T, world)
@@ -68,25 +68,14 @@ function has_chain_rrule(T, world)
   # It can be seen that checking if it matches is the correct way to decide if we should use the rrule or not.
 
 
-  if !is_ambig && matching_cr_sig(no_rrule_m, rrule_m)  # Not ambiguous, and opted-out.
-    # Return the instance for configured_rrule_m, which is invalidated if a configured rule
-    # is added, and for rrule_m, which is invalidated if an unconfigured rule is added
-    # (the redispatcher instance is never inferred, so it has no backedge to rrule_m).
-    # Do not need an edge for `no_rrule` as no addition of methods to that can cause this
-    # decision to need to be revisited (only changes to `rrule`), since we are already not
-    # using the rrule, so not using more rules wouldn't change anything.
-    edges = rrule_m === configured_rrule_m ? (rrule_m.instance,) :
-      (configured_rrule_m.instance, rrule_m.instance)
-    return false, edges, nothing
-  else
-    # Either is ambiguous, and we should try to use it, and then error
-    # or we are uses a rrule, no need to add any edges for `rrule`, as it will generate 
-    # code with natural edges if a new method is defined there.
-    # We also do not need an edge to `no_rrule`, as any time a method is added to `no_rrule`
-    # a corresponding method is added to `rrule` (to return `nothing`), thus we will already
-    # be revisiting this decision when a new opt-out is added.
-    return true, (), rrule_m
-  end
+  is_ambig && return true, (), nothing  # Let the call to rrule report the ambiguity.
+
+  # When we bypass the redispatcher it has no inferred backedge to the unconfigured
+  # rule, so track both. An opt-out also defines an rrule and invalidates these edges.
+  edges = rrule_m === configured_rrule_m ? (rrule_m.instance,) :
+    (configured_rrule_m.instance, rrule_m.instance)
+  matching_cr_sig(no_rrule_m, rrule_m) && return false, edges, nothing
+  return true, edges, rrule_m
 end
 
 matching_cr_sig(t, s) = matching_cr_sig(t.method.sig, s.method.sig)

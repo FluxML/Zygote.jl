@@ -479,8 +479,8 @@ end
 function _mapreduce_generators(f, op, g, h)
   gf, hf = g.f, h.f
   ys = map((i, j) -> f(gf(i), hf(j)), g.iter, h.iter)
-  # Match Base's left fold without widening small integers as sum would.
-  return length(ys) == 1 ? only(ys) : foldl(op, ys)
+  # The foldl rule needs two inputs. Base widens a lone Bool to Int.
+  return length(ys) == 1 ? Base.reduce_first(op, only(ys)) : foldl(op, ys)
 end
 
 for (op, red) in ((:+, :sum), (:*, :prod))

@@ -18,7 +18,7 @@ import ForwardDiff
   C(i...) = CartesianIndex(i...)
   cases = [
     ((6,), (2:4,)), ((6,), (6:-2:1,)), ((6,), ([1, 3, 3, 6],)), ((6,), (Int32[1 2; 1 2],)), ((6,), (Int[],)),
-    ((6,), (Bool[1, 0, 0, 1, 1, 0],)), ((), ([1, 1],)),
+    ((6,), (Bool[1, 0, 0, 1, 1, 0],)), ((), ([1, 1],)), ((3,), (:, :, [1, 1])),
     ((4, 5), (:,)), ((4, 5), (:, 3)), ((4, 5), (3, :)), ((4, 5), (2:3, 1:2:5)), ((4, 5), ([1, 20, 1],)),
     ((4, 5), (:, [5, 1, 5])), ((4, 5), ([4, 1, 4], :)), ((4, 5), ([4, 1, 4], [2, 2])), ((4, 5), (2, [1, 1, 4])),
     ((4, 5), (2:3, [1, 1, 4])), ((4, 5), (:, [1 5; 1 2])), ((4, 5), (:, [true, false, true, false, true])),
@@ -85,6 +85,13 @@ import ForwardDiff
       @test dx isa Zygote.ChainRules.OneElement
       @test dx[1:3] == [0, 1, 0]
     end
+    x = Fill(2.0, (-1:1,))
+    for i in (-1, 1)
+      dx = only(gradient(x -> x[i]^2, x))
+      @test axes(dx) == axes(x)
+      @test dx[i] == 4
+    end
+    @test only(gradient(x -> x[-1:0][2], x))[0] == 1
     f(t) = Fill(t, 8)[2]^2
     @test gradient(f, 3.0) == (6.0,)
     @test gradient(t -> only(gradient(f, t)), 3.0) == (2.0,)
@@ -109,6 +116,13 @@ import ForwardDiff
     @test_throws DimensionMismatch back([1.0, 2.0])
     mask .= true
     @test_throws DimensionMismatch back_mask([1.0])
+  end
+
+  @testset "GPU vector resized after the forward pass" begin
+    x = JLArray(ones(3))
+    _, back = pullback(getindex, x, [1, 3])
+    resize!(x, 2)
+    @test_throws DimensionMismatch back(JLArray(ones(2)))
   end
 
   @testset "in a loop" begin
@@ -169,5 +183,7 @@ import ForwardDiff
     a = Int8[10, 10]
     @test first(pullback(products, a, a)) === products(a, a)
     @test gradient(products, [2., 3.], [4.]) == ([4., 0.], [2.])
+    comparisons(x, y) = mapreduce(>, +, (i for i in x), (j for j in y))
+    @test first(pullback(comparisons, [2.], [1.])) === 1
   end
 end
