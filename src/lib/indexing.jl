@@ -67,8 +67,17 @@ index_primal(f, x, inds) = f(x, inds...), to_indices(x, inds)
 
 function index_primal(f, x::AnyGPUArray, inds)
   device_inds = device_indices(x, inds)
-  return (@inbounds f(x, device_inds...)), device_inds
+  return (@inbounds f(x, device_inds...)), scatter_indices(f, device_inds, inds)
 end
+
+# The scatter is unchecked. Save a private copy if the caller can still change
+# the checked indices, either directly or through `parentindices` of a view.
+function scatter_indices(f, device_inds, inds)
+  map(device_inds) do i
+    i isa AbstractGPUArray && (f === view || any(j -> j === i, inds)) ? copy(i) : i
+  end
+end
+ChainRulesCore.@non_differentiable scatter_indices(::Any, ::Any, ::Any)
 
 # Index arrays on the host are checked there, as doing it on the device waits for it, and
 # copied to the device once for both passes.

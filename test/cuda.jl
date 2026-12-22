@@ -8,6 +8,7 @@ using Zygote: Grads
 using Random: Random, randn!
 import FiniteDifferences
 import ForwardDiff
+import NNlib
 
 CUDA.allowscalar(false)
 
@@ -466,6 +467,13 @@ end
   @test collect(gradient(x -> sum(abs2, x[mask]), cu(x))[1]) ≈ 2 .* x .* mask
   @test collect(gradient(x -> sum(abs2, x[x .> 0.5f0]), cu(x))[1]) ≈ 2 .* x .* mask
   @test_throws BoundsError gradient(x -> sum(x[:, [5]]), cu(x))
+
+  for op in (getindex, view)
+    idx = cu([1, 3])
+    _, back = pullback(op, CUDA.ones(3), idx)
+    idx .= 2
+    @test Array(back(CUDA.ones(2))[1]) == [1, 0, 1]
+  end
 
   g_gpu = CUDA.allowscalar(() -> gradient(x -> x[2] * x[1, 2], cu(x))[1])
   @test g_gpu isa CuArray{Float32}
