@@ -1,4 +1,5 @@
 using ChainRulesCore: AbstractThunk, ProjectTo
+using FillArrays: Fill
 using JLArrays: JLArray
 using NNlib: NNlib  # for `NNlib.scatter!` on a GPU
 import ForwardDiff
@@ -69,6 +70,17 @@ import ForwardDiff
     @test gradient(x -> x[1] + sum(x[1:2]) + x[1, 2], [1.0 3.0; 2.0 4.0]) == ([2 1; 1 0],)
     @test gradient(x -> view(x, 2)[]^2, [1.0, 3.0]) == ([0, 6],)
     @test gradient(x -> sum(x[1:2] .* 2.0), [true, false]) == (nothing,)
+  end
+
+  @testset "scalar indexing of Fill (#863)" begin
+    for f in (x -> x[2], x -> sum(view(x, 2)))
+      dx = only(gradient(f, Fill(3, 10_000)))
+      @test dx isa Zygote.ChainRules.OneElement
+      @test dx[1:3] == [0, 1, 0]
+    end
+    f(t) = Fill(t, 8)[2]^2
+    @test gradient(f, 3.0) == (6.0,)
+    @test gradient(t -> only(gradient(f, t)), 3.0) == (2.0,)
   end
 
   @testset "cotangents with `nothing`s" begin

@@ -34,6 +34,7 @@ end
 
 # Array Constructors
 @adjoint function (::Type{T})(x::Number, sz) where {T <: Fill}
+    back(Δ::ChainRules.OneElement) = (isderiving() ? sum(Δ) : Δ.val, nothing)
     back(Δ::AbstractArray) = (lazy_cotangent(x, () -> sum(Δ)), nothing)
     back(Δ::NamedTuple) = (Δ.value, nothing)
     return Fill(x, sz), back

@@ -3,8 +3,9 @@
 # gradient to the host and back when `inds` has an array (#1776).
 
 using GPUArraysCore: AbstractGPUArray, AnyGPUArray
+using FillArrays: Fill
 
-const HostArray{T} = Union{Array{T},SubArray{T,<:Any,<:Array},
+const HostArray{T} = Union{Array{T},Fill{T},SubArray{T,<:Any,<:Array},
   LinearAlgebra.Adjoint{T,<:Array},LinearAlgebra.Transpose{T,<:Array}}
 
 """
@@ -95,10 +96,20 @@ device_index(x, i) = isbits(i) ? i : copyto!(similar(x, eltype(i), size(i)), con
 device_index(x, i::AbstractGPUArray) = i
 device_index(x, i::AnyGPUArray) = copy(i)
 
-index_cotangent(x, project, dy, inds) = Thunk(IndexCotangent(x, project, bound_thunk(dy), inds))
+function index_cotangent(x, project, dy, inds)
+  c = IndexCotangent(x, project, bound_thunk(dy), inds)
+  # A scalar view has one entry. Keep it visible to wrap_chainrules_input,
+  # which materialises it for rules that need a dense array (e.g. FFTW).
+  if x isa HostArray && project isa ProjectTo{AbstractArray} && inds isa Tuple{Vararg{Integer}}
+    d = slice_cotangent(c)
+    return d isa AbstractZero ? nothing : one_element(x, only(d), inds)
+  end
+  return Thunk(c)
+end
 index_cotangent(x, project, ::AbstractZero, inds) = nothing
 index_cotangent(x::HostArray, project::ProjectTo{<:Number}, dy::Number, inds) =
-  ProjectTo(x)(ChainRules.OneElement(project(dy), Tuple(CartesianIndices(x)[inds...]), axes(x)))
+  one_element(x, project(dy), inds)
+one_element(x, dy, inds) = ProjectTo(x)(ChainRules.OneElement(dy, Tuple(CartesianIndices(x)[inds...]), axes(x)))
 # for arrays of `Bool`s
 index_cotangent(x, ::ProjectTo{<:AbstractZero}, dy, inds) = nothing
 index_cotangent(x, ::ProjectTo{<:AbstractZero}, ::AbstractZero, inds) = nothing
