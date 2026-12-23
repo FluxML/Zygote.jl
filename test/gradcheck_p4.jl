@@ -6,6 +6,7 @@ using LinearAlgebra
 using Statistics
 using SparseArrays
 using FillArrays
+using JLArrays: JLArray
 using AbstractFFTs
 using FFTW
 using Distances
@@ -195,6 +196,17 @@ end
   @test back(ones(N))[1] isa Vector
   @test back(ones(N))[1] == ones(N) .* exp(x)
   @test gradtest(x->exp.(Fill(3 * first(x), N)), [x])
+
+  # A GPU cotangent broadcasts the scalar pullback, which Adapt must rebuild for the device (#1790).
+  @testset "unary broadcast with a GPU cotangent" begin
+    d = Float32[1, 2, 3]
+    _, back = Zygote.pullback(x -> exp.(x), Fill(0.5f0, 3))
+    dx = back(JLArray(d))[1]
+    @test dx isa JLArray
+    @test Array(dx) ≈ back(d)[1]
+    w = JLArray(d)
+    @test gradient(a -> sum(exp.(Fill(a, 3)) .* w), 0.5f0)[1] ≈ gradient(a -> sum(exp.(Fill(a, 3)) .* d), 0.5f0)[1]
+  end
 
   # Ops with a single-argument rule on `Numeric` used to be ambiguous with the `Fill` one (#1688).
   @testset "unary broadcast of $f" for f in (+, -, identity, tanh, exp, log, sqrt, inv, conj, real, imag, abs2, Float32,
