@@ -133,6 +133,40 @@ end
     end
 end
 
+@testset "conditional generators over zip and enumerate (#1798)" begin
+    x = [1.0, -2.0, 3.0]
+    w = [0.5, 0.25, 2.0]
+
+    gx, gw = gradient((x, w) -> sum(a * b for (a, b) in zip(x, w) if a > 0), x, w)
+    @test gx isa Vector{Float64}
+    @test gx == [0.5, 0.0, 2.0]
+    @test gw isa Vector{Float64}
+    @test gw == [1.0, 0.0, 3.0]
+
+    ge = gradient(x -> sum(v for (i, v) in enumerate(x) if i != 2), x)[1]
+    @test ge isa Vector{Float64}
+    @test ge == [1.0, 0.0, 1.0]
+
+    gp = gradient(x -> collect(zip(x, w))[2][1], x)[1]
+    @test gp isa Vector{Float64}
+    @test gp == [0.0, 1.0, 0.0]
+
+    # the gradient can be used in arithmetic, e.g. a descent step
+    @test w .- 0.1 .* gw ≈ [0.4, 0.25, 1.7]
+
+    # integer inputs get a float gradient, like other numeric arrays
+    @test gradient(x -> sum(a * b for (a, b) in zip(x, w) if a > 0), [1, -2, 3])[1] == [0.5, 0.0, 2.0]
+
+    # arrays of arrays keep `nothing` for the unused elements
+    vs = [[1.0, 2.0], [3.0, 4.0]]
+    gv = gradient(vs -> sum(sum(v) for (i, v) in enumerate(vs) if i == 1), vs)[1]
+    @test gv[1] == [1.0, 1.0]
+    @test gv[2] === nothing
+
+    # an argument none of whose elements is used still gets `nothing`
+    @test gradient((x, w) -> sum(a for (a, b) in zip(x, w)), x, w)[2] === nothing
+end
+
 @testset "dictionary comprehension" begin
     d = Dict(1 => 5, 2 => 6)
     g = gradient(d -> sum([v^2 for (_,v) in d]), d)[1]
@@ -157,13 +191,13 @@ end
         d = Dict{Int, Float64}(i => v for (i,v) in enumerate(w) if !isnan(v))
         sum(v for (_, v) in d)
     end
-    @test gradient(f_generator_conditional, w)[1] == [ones(5); nothing]
+    @test gradient(f_generator_conditional, w)[1] == [ones(5); 0.0]
 
     function f_comprehension_conditional(w)
         d = Dict{Int, Float64}(i => v for (i,v) in enumerate(w) if !isnan(v))
         sum(v for (_, v) in d)
     end
-    @test gradient(f_comprehension_conditional, w)[1] == [ones(5); nothing]
+    @test gradient(f_comprehension_conditional, w)[1] == [ones(5); 0.0]
 end
 
 @testset "_reverse" begin

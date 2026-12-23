@@ -350,7 +350,8 @@ end
 @adjoint function enumerate(xs)
   back(::AbstractArray{Nothing}) = nothing
   back(dy::NamedTuple{(:itr,)}) = tuple(dy.itr)
-  back(diys::AbstractArray{Union{Nothing, T}}) where T = (map(x -> x === nothing ? x : last(x), diys),)
+  back(diys::AbstractArray{Union{Nothing, T}}) where T =
+    (_iter_cotangent(xs, map(x -> x === nothing ? x : last(x), diys)),)
   back(diys) = (map(last, diys),)
   enumerate(xs), back
 end
@@ -390,10 +391,19 @@ end
   return collect(p), collect_product_pullback
 end
 
+# Like splatting (#1765), an element that isn't used, e.g. one skipped by a conditional generator,
+# has cotangent `nothing`. For an array of numbers it becomes a zero, so the gradient is numeric.
+# Arrays of other things, and arrays where no element is used at all, are left as they are.
+function _iter_cotangent(x::AbstractArray, dx::AbstractArray)
+  d = _splat_cotangent(dx, _splat_type(x))
+  return d === nothing ? dx : d
+end
+_iter_cotangent(x, dx) = dx
+
 function zipfunc(xs, dy)
   getters = ntuple(n -> StaticGetter{n}(), length(xs))
   map(xs, getters) do x, getter
-    dx = map(getter, dy)
+    dx = _iter_cotangent(x, map(getter, dy))
     _project(x, _restore(dx, _tryaxes(x)))
   end
 end
