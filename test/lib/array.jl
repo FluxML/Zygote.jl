@@ -167,6 +167,44 @@ end
     @test gradient((x, w) -> sum(a for (a, b) in zip(x, w)), x, w)[2] === nothing
 end
 
+# https://github.com/FluxML/Zygote.jl/issues/1809
+@testset "for loops over enumerate" begin
+  function index_times_square(x)
+    s = 0.0
+    for (i, v) in enumerate(x)
+      s += i * v^2
+    end
+    s
+  end
+  function square(x)
+    s = 0.0
+    for (_, v) in enumerate(x)
+      s += v^2
+    end
+    s
+  end
+  x = [2.0, 3.0, 4.0]
+  @test gradient(index_times_square, x)[1] == [4.0, 12.0, 24.0]
+  @test gradient(square, x)[1] == [4.0, 6.0, 8.0]
+
+  # the iterator cotangent is a NamedTuple with or without the `from` field of Julia 1.15
+  _, back = Zygote.pullback(enumerate, x)
+  @test back((itr = [1.0, 2.0, 3.0],)) == ([1.0, 2.0, 3.0],)
+  @test back((itr = [1.0, 2.0, 3.0], from = nothing)) == ([1.0, 2.0, 3.0],)
+
+  if VERSION >= v"1.15-"
+    function from_zero(x)
+      s = 0.0
+      for (i, v) in enumerate(x; from = 0)
+        s += i * v^2
+      end
+      s
+    end
+    @test gradient(from_zero, x)[1] == [0.0, 6.0, 16.0]
+    @test gradient(x -> sum(i * v for (i, v) in enumerate(x; from = 0)), x)[1] == [0.0, 1.0, 2.0]
+  end
+end
+
 @testset "dictionary comprehension" begin
     d = Dict(1 => 5, 2 => 6)
     g = gradient(d -> sum([v^2 for (_,v) in d]), d)[1]

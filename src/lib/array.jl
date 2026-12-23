@@ -347,13 +347,15 @@ end
 
 # Iterators
 
-@adjoint function enumerate(xs)
+# Julia 1.15 adds a keyword `from` to `enumerate`, and a field to `Enumerate`, so the
+# cotangent of the iterator can also be `(itr = ..., from = ...)` (#1809).
+@adjoint function enumerate(xs; kw...)
   back(::AbstractArray{Nothing}) = nothing
-  back(dy::NamedTuple{(:itr,)}) = tuple(dy.itr)
+  back(dy::NamedTuple) = tuple(dy.itr)
   back(diys::AbstractArray{Union{Nothing, T}}) where T =
     (_iter_cotangent(xs, map(x -> x === nothing ? x : last(x), diys)),)
   back(diys) = (map(last, diys),)
-  enumerate(xs), back
+  enumerate(xs; kw...), back
 end
 
 function _pullback(cx::AContext, ::Type{<:Iterators.Filter}, f, x)
