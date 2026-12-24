@@ -192,6 +192,8 @@ accum(x::AbstractThunk, y::Number) = defer(accum, x, y)
 # In-place accumulation (#365)
 
 const BufferArray = Union{Array{<:Number},AbstractGPUArray{<:Number}}
+# Of the entries of an array of e.g. arrays or structs, `nothing` where there is none yet
+const ElementArray = Array{>:Nothing}
 
 """
     AccumBuffer(data::Union{Array,AbstractGPUArray})
@@ -205,12 +207,15 @@ handing it to a pullback or returning it, so the buffer never escapes.
 
 It is mutable to be allocated once, instead of boxed anew at each step of a loop.
 """
-mutable struct AccumBuffer{A<:BufferArray}
+mutable struct AccumBuffer{A<:Union{BufferArray,ElementArray}}
   const data::A
 end
 
+const ElementBuffer = AccumBuffer{<:ElementArray}
+
 unbuffer(x) = x
 unbuffer(x::AccumBuffer) = x.data
+unbuffer(x::ElementBuffer) = _narrow(x.data)
 unbuffer(x::NamedTuple) = map(unbuffer, x)
 
 """
@@ -306,6 +311,7 @@ _own(x::BufferArray) = AccumBuffer(copy(x))
 _own(x::ChainRules.OneElement) = _own_new(_dense(x))
 _own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
 _own(t::IndexSumThunk) = _own(t.f)
+_own(t::ElementThunk) = (dx = t.f(); dx === nothing ? nothing : AccumBuffer(dx))
 _own(s::IndexSum) = foldl(_add!!, Base.tail(s.terms); init=_own(first(s.terms)))
 _own_new(x) = x isa BufferArray ? AccumBuffer(x) : x
 _own_new(x::ChainRules.OneElement) = _own(x)
@@ -349,6 +355,13 @@ function _add!!(b::AccumBuffer{<:AbstractGPUArray{<:Number}}, y::AbstractArray)
     return _buffer(x, y)
   x .+= y
   return b
+end
+
+_add!!(b::ElementBuffer, ::Nothing) = b
+_add!!(b::ElementBuffer, y::ElementThunk) = addelement!!(b, element_cotangent(y.f), y.f.ind)
+function _add!!(b::ElementBuffer, y::AbstractArray)
+  axes(b.data) == axes(y) || return accum(unbuffer(b), y)
+  return foldl((b, i) -> addelement!!(b, y[i], i), eachindex(IndexLinear(), y); init=b)
 end
 
 # Nested AD differentiates the reverse pass, so must not see the mutation.

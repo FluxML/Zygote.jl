@@ -28,7 +28,22 @@ const IndexThunk = Thunk{<:IndexCotangent}
 # For one entry of an array on the host, as `x[i]` or `view(x, i)`. It evaluates to a `OneElement`.
 const EntryThunk = Thunk{<:IndexCotangent{<:HostArray,<:Any,<:Any,<:Tuple{Vararg{Integer}}}}
 
-const SingleIndexCotangent = Union{IndexThunk,ChainRules.OneElement}
+"""
+    ElementCotangent(x, project, dy, ind)
+
+Like `IndexCotangent`, for one entry of an `Array` of anything but numbers, such as arrays or
+structs, at the linear index `ind`. It evaluates to an array of `nothing`s but for that entry.
+"""
+struct ElementCotangent{X<:Array,P,D}
+  x::X
+  project::P
+  dy::D
+  ind::Int
+end
+
+const ElementThunk = Thunk{<:ElementCotangent}
+
+const SingleIndexCotangent = Union{IndexThunk,ElementThunk,ChainRules.OneElement}
 
 # Keep the reads in `sum(i -> x[i] * x[i+1], ...)` sparse until the closure's
 # cotangents are combined. Only group single reads so the type cannot grow in loops.
@@ -70,6 +85,90 @@ index_adjoint(x::HostArray, dy, inds::Tuple{Vararg{Integer}}) =
 
 # Rules may pass it to BLAS or an FFT, so are given an `Array` instead of a `OneElement`.
 wrap_chainrules_input(t::EntryThunk) = wrap_chainrules_input(t.f())
+
+function (c::ElementCotangent)()
+  dy = element_cotangent(c)
+  dy === nothing && return nothing
+  dx = fill!(similar(c.x, Union{Nothing,typeof(dy)}), nothing)
+  dx[c.ind] = dy
+  return dx
+end
+
+element_cotangent(c::ElementCotangent) = _project_element(c.project, _unthunk(c.dy))
+_project_element(project, dy) = wrap_chainrules_output(project(wrap_chainrules_input(dy)))
+_project_element(::typeof(identity), dy) = dy
+
+# Its entries follow Zygote's conventions already
+unthunk_tangent(t::ElementThunk) = t.f()
+wrap_chainrules_input(t::ElementThunk) = wrap_chainrules_input(t.f())
+
+# `b.data[i] += dy`, in a new buffer if `b.data` can't hold it
+addelement!!(b, ::Nothing, i) = b
+function addelement!!(b, dy, i)
+  dx = b.data
+  v = accum(dx[i], dy)
+  if v isa eltype(dx)
+    dx[i] = v
+    return b
+  end
+  wider = copyto!(similar(dx, Base.promote_typejoin(eltype(dx), typeof(v))), dx)
+  wider[i] = v
+  return AccumBuffer(wider)
+end
+
+_narrow(dx::Array{T}) where {T} = any(isnothing, dx) ? dx : convert(Array{Base.nonnothingtype(T)}, dx)
+
+element_thunk(x, project, dy, ind) = Thunk(ElementCotangent(x, project, dy, ind))
+element_thunk(x, project, ::Nothing, ind) = nothing
+element_thunk(x, ::ProjectTo{<:AbstractZero}, dy, ind) = nothing
+element_thunk(x, ::ProjectTo{<:AbstractZero}, ::Nothing, ind) = nothing
+
+# Nested AD evaluates it eagerly, like `index_cotangent`.
+function _pullback(::AContext, ::typeof(element_thunk), x, project, dy, ind)
+  dx = _unthunk(element_thunk(x, project, dy, ind))
+  function element_thunk_pullback(Δ)
+    ddx = _unthunk(Δ)
+    (dx === nothing || ddx === nothing) && return nothing
+    return (nothing, nothing, nothing, ddx[ind], nothing)
+  end
+  return dx, element_thunk_pullback
+end
+
+_use_element_pullback(rule, f, args) = f === typeof(getindex) && rule !== nothing &&
+  rule.method.module === ChainRules && rule.method.sig == Tuple{typeof(rrule), f, AbstractArray, Vararg} &&
+  args[1] <: Array && length(args) > 1 && all(T -> T <: Integer, args[2:end])
+
+_element_pullback(_, f, args...) = ∇element(args...)
+
+function ∇element(x::Array, inds::Vararg{Integer,N}) where {N}
+  y = x[inds...]
+  project = ProjectTo(y)
+  ind = LinearIndices(x)[inds...]
+  function element_back(Δ)
+    dx = element_thunk(x, project, Δ, ind)
+    return dx === nothing ? nothing : (nothing, dx, ntuple(Returns(nothing), Val(N))...)
+  end
+  return y, element_back
+end
+
+# Differentiating the code of `iterate` would record its bounds check and the arithmetic of its
+# state at each step of a loop. The pullback has the same type whether or not the loop ends there,
+# so that the stack it is recorded in stays typed.
+struct ArrayIteratePullback{C<:AContext,X<:Array}
+  cx::C
+  x::X
+  i::Int
+end
+
+function (b::ArrayIteratePullback)(Δ)
+  Δ === nothing && return nothing
+  _, back = _pullback(b.cx, getindex, b.x, b.i)
+  dxs = back(Δ[1])
+  return dxs === nothing ? nothing : (nothing, dxs[2], nothing)
+end
+
+_pullback(cx::AContext, ::typeof(iterate), x::Array, i::Int) = iterate(x, i), ArrayIteratePullback(cx, x, i)
+_pullback(cx::AContext, ::typeof(iterate), x::Array) = _pullback(cx, iterate, x, 1)
 
 function _use_index_pullback(rule, f, args)
   rule === nothing && return false

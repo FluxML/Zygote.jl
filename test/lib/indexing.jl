@@ -170,6 +170,53 @@ import ForwardDiff
     @test back(nothing) == (nothing,)
   end
 
+  # `f` summed over the entries of `xs`, by index or iterating
+  by_index(f, xs) = (s = 0.0; for i in eachindex(xs); s += f(xs[i]); end; s)
+  by_iterate(f, xs) = (s = 0.0; for x in xs; s += f(x); end; s)
+
+  @testset "arrays of anything but numbers (#1808), $loop" for loop in (by_index, by_iterate)
+    vs = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+    @test gradient(xs -> loop(x -> sum(abs2, x), xs), vs) == (2 .* vs,)
+    @test gradient(xs -> loop(t -> t[1] * t[2], xs), [(1.0, 2.0), (3.0, 4.0)]) == ([(2.0, 1.0), (4.0, 3.0)],)
+    @test gradient(xs -> loop(p -> p.a * p.b, xs), [(a=1.0, b=2.0)]) == ([(a=2.0, b=1.0)],)
+    @test gradient(xs -> loop(sum, xs), Any[1.0, [2.0, 3.0], (4.0, 5.0)]) == (Any[1.0, [1.0, 1.0], (1.0, 1.0)],)
+    @test gradient(xs -> loop(x -> real(sum(x .* im)) + sum(x), xs), vs) == ([ones(2) for _ in 1:3],)
+    @test gradient(xs -> loop(x -> x === nothing ? 0.0 : x^2, xs), [1.0, nothing, 3.0]) == ([2.0, nothing, 6.0],)
+    @test gradient(xs -> loop(sum, xs), Vector{Float64}[]) == (nothing,)
+
+    many = [rand(3) for _ in 1:2000]
+    gradient(loop, sum, many)
+    @test @allocated(gradient(loop, sum, many)) < 10_000_000  # 160 MB with an array like `many` per entry
+  end
+
+  @testset "sums of entries of an array of arrays" begin
+    vs = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+    @test gradient(xs -> sum(xs[1]) * sum(xs[1]) + sum(xs[2]), vs) == ([[6.0, 6.0], [1.0, 1.0], nothing],)
+    @test gradient(xs -> sum(map(sum, xs)) + sum(xs[1]), vs) == ([[2.0, 2.0], [1.0, 1.0], [1.0, 1.0]],)
+    @test gradient(xs -> sum(sum, xs[1:2]) + sum(xs[1]) + sum(xs[3]), vs) == ([[2.0, 2.0], [1.0, 1.0], [1.0, 1.0]],)
+    @test gradient(xs -> sum(i -> sum(xs[i]), 1:3), vs) == ([ones(2) for _ in 1:3],)
+    @test gradient(xs -> sum(xs[2, 2]) + sum(xs[1]), reshape([[1.0], [2.0], [3.0], [4.0]], 2, 2)) == ([[[1.0]] [nothing]; [nothing] [[1.0]]],)
+
+    b = Zygote._own(Zygote.element_thunk(vs, ProjectTo(vs[1]), ones(2), 1))
+    @test Zygote.accum!!(b, Zygote.element_thunk(vs, ProjectTo(vs[1]), ones(2), 3)) === b
+    @test Zygote.unbuffer(b) == [ones(2), nothing, ones(2)]
+  end
+
+  @testset "iterating an array" begin
+    @test gradient(xs -> (s = 0.0; for x in xs; x > 2 && break; s += x^2; end; s), [1.0, 2.0, 3.0]) == ([2.0, 4.0, 0.0],)
+    @test gradient(xs -> (s = 0.0; for x in xs; x > 2 && continue; s += x^2; end; s), [3.0, 1.0, 2.0]) == ([0.0, 2.0, 4.0],)
+    @test gradient(xs -> by_iterate(abs2, xs), [1.0 2.0; 3.0 4.0]) == ([2.0 4.0; 6.0 8.0],)
+
+    # the same type at the end of the loop, so that its stack is typed
+    back(i) = Zygote._pullback(Zygote.Context(), iterate, ones(2), i)[2]
+    @test typeof(back(2)) == typeof(back(3))
+    @test back(3)(nothing) === nothing
+
+    second(f, xs) = gradient(xs -> sum(sum, gradient(xs -> by_iterate(f, xs), xs)[1]), xs)[1]
+    @test second(x -> x^3, [1.0, 2.0]) == [6.0, 12.0]
+    @test second(x -> sum(x .^ 3), [[1.0, 2.0], [3.0, 4.0]]) == [[6.0, 12.0], [18.0, 24.0]]
+  end
+
   @testset "mapreduce over pairs of views (#1487)" begin
     x, y = rand(4096), rand(4096)
     groups = [collect(i:i+31) for i in 1:32:length(x)]

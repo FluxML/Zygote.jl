@@ -32,6 +32,8 @@ function _generate_pullback(ctx, world, f, args...)
       impl = _sum_pullback
     elseif (f === typeof(getindex) || f === typeof(view)) && _use_index_pullback(rule, f, args)
       impl = _index_pullback
+    elseif _use_element_pullback(rule, f, args)
+      impl = _element_pullback
     else
       return :($chain_rrule_f(ZygoteRuleConfig(ctx), f, args...))
     end
