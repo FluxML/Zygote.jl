@@ -136,7 +136,7 @@ function typed_record!(forw, T)
   sig = push!(b, xcall(Core, :apply_type, Tuple, cx, T.parameters...))
   R = push!(b, xcall(Core.Compiler, :return_type, GlobalRef(Zygote, :_pullback_record), sig))
   xs = [push!(b, xcall(Zygote, :slot, R, Val(i), x)) for (i, x) in enumerate(forw[rec].expr.args[2:end])]
-  pb = push!(b, Expr(:call, Pullback{T}, push!(b, xtuple(xs...))))
+  pb = push!(b, xcall(Zygote, :bounded_pullback, T, push!(b, xtuple(xs...))))
   branches(b)[end].args[1] = push!(b, xtuple(y, pb))
   return forw
 end
@@ -146,6 +146,7 @@ function reverse_stacks!(adj, stks)
   entry = block(ir, length(blocks(adj.primal)))
   self = argument!(entry, at = 1)
   t = pushfirst!(entry, xcall(:getfield, self, QuoteNode(:t)))
+  t = insertafter!(ir, t, xcall(Zygote, :unbox, t))
   repl = Dict()
   for (i, (b′, α, kind)) in enumerate(stks)
     if kind === :stack
@@ -172,38 +173,56 @@ end
 varargs(m::Method, n) = m.isva ? n - m.nargs + 1 : nothing
 
 # The generators decompose the same signature many times in a row (the forward and the backward
-# pass, for each context and cotangent type), so the result is kept until the world age moves.
-# an `IdDict`, since a `Dict` would be recompiled for the type of every signature used as key
-const decompositions = IdDict{Any,Tuple{IR,IR}}()
+# pass, for each context and cotangent type), and inference runs each of them again for every
+# constant it propagates, so the results are kept until the world age moves.
+# `IdDict`s, since a `Dict` would be recompiled for the type of every signature used as key
+const decompositions = IdDict{Any,Tuple{IR,IR,Vector{GlobalRef}}}()
+const generated_code = IdDict{Any,Any}()
 const decompositions_world = Ref(UInt(0))
 const decompositions_lock = ReentrantLock()
 
 function clear_decompositions!()
   @lock decompositions_lock begin
     empty!(decompositions)
+    empty!(generated_code)
     decompositions_world[] = 0
   end
 end
 
-function cached_decomposition(T, world)
+function cached(cache, key, world)
   @lock decompositions_lock begin
-    decompositions_world[] == world ? get(decompositions, T, nothing) : nothing
+    decompositions_world[] == world ? get(cache, key, nothing) : nothing
   end
 end
 
-function cache_decomposition!(T, world, forw, back)
-  # drop the metadata, which holds the `CodeInfo` that the generators go on to rewrite
-  entry = (IR(forw.defs, forw.blocks, forw.lines, nothing),
-           IR(back.defs, back.blocks, back.lines, nothing))
+function cache!(cache, key, world, entry)
   @lock decompositions_lock begin
     if world > decompositions_world[]
-      empty!(decompositions)
+      clear_decompositions!()
       decompositions_world[] = world
     end
     # a generator for an older world can't reuse or replace what newer ones use
-    world == decompositions_world[] && (decompositions[T] = entry)
+    world == decompositions_world[] && (cache[key] = entry)
   end
   return
+end
+
+cached_decomposition(T, world) = cached(decompositions, T, world)
+
+# drop the metadata, which holds the `CodeInfo` that the generators go on to rewrite
+cache_decomposition!(T, world, forw, back, bindings) =
+  cache!(decompositions, T, world, (IR(forw.defs, forw.blocks, forw.lines, nothing),
+                                    IR(back.defs, back.blocks, back.lines, nothing), bindings))
+
+# The code generated for a call of signature `T`. It is copied, since inference rewrites it.
+function cached_code(T, world)
+  code = cached(generated_code, T, world)
+  return code === nothing ? nothing : copy(code)
+end
+
+function cache_code!(T, world, code)
+  cache!(generated_code, T, world, copy(code))
+  return code
 end
 
 # `copy(::IR)` shares the expressions, which the passes after `stacks!` rewrite in place.
@@ -215,11 +234,12 @@ function _generate_pullback_via_decomposition(T, world, side::Symbol)
   entry = cached_decomposition(T, world)
   if entry === nothing
     va = varargs(m.method, length(T.parameters))
-    forw, back = stacks!(Adjoint(IR(m); varargs = va, normalise = false, world), T)
-    cache_decomposition!(T, world, forw, back)
-    entry = (forw, back)
+    bindings = GlobalRef[]
+    forw, back = stacks!(Adjoint(IR(m); varargs = va, normalise = false, world, bindings), T)
+    cache_decomposition!(T, world, forw, back, bindings)
+    entry = (forw, back, bindings)
   end
-  return m, copy_ir(side === :forward ? entry[1] : entry[2], m)
+  return m, copy_ir(side === :forward ? entry[1] : entry[2], m), entry[3]
 end
 
 function stacklines(T::Type)

@@ -21,6 +21,21 @@ end
 
 Pullback{S}(x) where S = Pullback{S,typeof(x)}(x)
 
+# A large record, kept on the heap: inline, it would be copied into the record of every caller, by
+# code that is slow to compile (#1817). `x` is untyped so that its entries are read without a copy.
+struct Boxed{T}
+  x::Any
+  Boxed(x::T) where T = new{T}(x)
+end
+
+unbox(x) = x
+unbox(b::Boxed{T}) where T = b.x::T
+
+const MAX_INLINE_RECORD = 256 # bytes
+
+# GPU arrays can store pointer-free records, including slots with inline union fields.
+isboxed(T) = !Base.datatype_pointerfree(T) && sizeof(T) > MAX_INLINE_RECORD
+
 typenodes(T::DataType) = 1 + sum(typenodes, T.parameters; init = 0)
 typenodes(T::Union) = typenodes(T.a) + typenodes(T.b)
 typenodes(T::UnionAll) = typenodes(Base.unwrap_unionall(T))
@@ -65,14 +80,14 @@ end
   return S <: Slot ? :($S(x)) : :x
 end
 
-# Records of straight-line code nest the pullback types of their callees. At second order these
+# Records of code without loops nest the pullback types of their callees. At second order these
 # grow to 10⁵ type nodes, whose inference takes most of the compile time (#1784). Past the
 # budget, the record goes untyped, for dynamic dispatch in the backward pass.
 const MAX_PULLBACK_NODES = 10_000
 
 @generated function bounded_pullback(::Type{F}, t::T) where {F,T}
-  P = typenodes(T) <= MAX_PULLBACK_NODES ? Pullback{F,T} : Pullback{F,Any}
-  return :($P(t))
+  typenodes(T) <= MAX_PULLBACK_NODES || return :(Pullback{F,Any}(t))
+  return isboxed(T) ? :(Pullback{F}(Boxed(t))) : :(Pullback{F}(t))
 end
 
 # Nested AD would otherwise transform these for the signature of every pullback it differentiates.
@@ -83,11 +98,14 @@ _pullback(::AContext, ::typeof(bounded_pullback), F, t) =
   bounded_pullback(F, t), Δ -> (nothing, nothing, _record_cotangent(Δ))
 _pullback(::AContext, ::typeof(branchy_pullback), F, t, loopy) =
   branchy_pullback(F, t, loopy), Δ -> (nothing, nothing, _record_cotangent(Δ), nothing)
+_pullback(::AContext, ::typeof(unbox), x) = unbox(x), Δ -> (nothing, Δ)
 
 typed_pullback(j::Pullback{S}) where S = Pullback{S}(map(unstack, j.t))
 
-needs_typed_pullback(::Type{<:Pullback{S,T}}) where {S,T} =
-  T === Tuple || (T <: Tuple && isconcretetype(T) && StackRef in fieldtypes(T))
+function needs_typed_pullback(@nospecialize(j))
+  T = j.parameters[2]
+  return T === Tuple || (T <: Tuple && isconcretetype(T) && StackRef in T.parameters)
+end
 
 struct CompileError
   T

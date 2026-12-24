@@ -625,21 +625,38 @@ end
 
 @generated nt_nothing(x) = Expr(:tuple, [:($f=nothing) for f in fieldnames(x)]...)
 
-@generated pair(::Val{k}, v, _=nothing) where k = :($k = v,)
-@generated pair(::Val{k}, v, ::NamedTuple{keys}) where {k,keys} = k isa Int ? :($(getfield(keys, k)) = v,) : :($k = v,)
+@generated pair(::Val{k}, v) where k = :($k = v,)
+
+function field_tangent(cx, x, ::Val{f}, Δ) where f
+  key = f isa Int ? fieldname(typeof(x), f) : f
+  if isimmutable(x)
+    dx = (; nt_nothing(x)..., pair(Val(key), Δ)...)
+    return _project(x, dx)
+  else
+    dx = grad_mut(cx, x)
+    dx[] = (; dx[]..., pair(Val(key), accum(getfield(dx[], key), Δ))...)
+    return dx
+  end
+end
+field_tangent(cx, x::Tuple, i::Val, Δ) = onehot_tuple(Val(length(x)), i, Δ)
+field_tangent(cx, x::Module, i::Val, Δ) = nothing
 
 @_adjoint_keepthunks function literal_getfield(x, ::Val{f}) where f
   val = getfield(x, f)
   function back(Δ)
     accum_param(__context__, val, Δ) === nothing && return
-    if isimmutable(x)
-      dx = (; nt_nothing(x)..., pair(Val(f), Δ, x)...)
-      (_project(x, dx), nothing)
-    else
-      dx = grad_mut(__context__, x)
-      dx[] = (; dx[]..., pair(Val(f), accum(getfield(dx[], f), Δ))...)
-      return (dx,nothing)
-    end
+    return (field_tangent(__context__, x, Val(f), Δ), nothing)
+  end
+  unwrap(val), back
+end
+
+# Preserve the memory order and bounds check on the original read.
+@_adjoint_keepthunks function getfield(x, f, option, rest...)
+  val = getfield(x, f, option, rest...)
+  function back(Δ)
+    accum_param(__context__, val, Δ) === nothing && return
+    dx = field_tangent(__context__, x, Val(f), Δ)
+    return (dx, nothing, nothing, map(_ -> nothing, rest)...)
   end
   unwrap(val), back
 end

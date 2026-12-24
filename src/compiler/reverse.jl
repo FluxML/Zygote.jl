@@ -38,7 +38,7 @@ end
 unwrapquote(x) = x
 unwrapquote(x::QuoteNode) = x.value
 
-is_getproperty(ex) = iscall(ex, Base, :getproperty)
+is_getproperty(ex) = iscall(ex, Base, :getproperty) && length(ex.args) == 3
 
 # `Some(value)` if the global `mod.name` is constant in `world`, else `nothing`. Generators run in
 # their own definition world, not the `world` they generate code for, so with world-partitioned
@@ -57,29 +57,43 @@ else
     isconst(mod, name) ? Some(getfield(mod, name)) : nothing
 end
 
-isconst_global(world, mod, name) = const_global(world, mod, name) !== nothing
+# Lowering turns a qualified name `M.f` into `getproperty(M, :f)`. Its gradient isn't inferred (#1817),
+# and it hides the likes of `Base.getindex` from the passes below, so refer to the global itself.
+# Before Julia 1.12, only names of nested modules get here.
+function resolve_globals!(ir, world, bindings)
+  refs = Dict{Variable,GlobalRef}()
+  definition(x) = x isa Variable && haskey(ir, x) ? ir[x].expr : x
+  for (v, st) in ir
+    ex = st.expr
+    isexpr(ex, :call) && length(ex.args) == 3 && ex.args[3] isa QuoteNode &&
+      definition(ex.args[1]) == GlobalRef(Base, :getproperty) || continue
+    obj, name = definition(ex.args[2]), ex.args[3].value
+    mod = obj isa GlobalRef ? something(const_global(world, obj.mod, obj.name), Some(nothing)) : obj
+    mod isa Module && name isa Symbol || continue
+    ref = GlobalRef(mod, name)
+    obj isa GlobalRef && !(obj in bindings) && push!(bindings, obj)
+    ref in bindings || push!(bindings, ref)
+    ir[v] = ref
+    # Expose callees like Base.getindex without moving reads of mutable bindings.
+    val = const_global(world, mod, name)
+    val !== nothing && Base.issingletontype(typeof(something(val))) && (refs[v] = ref)
+  end
+  isempty(refs) || IRTools.prewalk!(x -> x isa Variable ? get(refs, x, x) : x, ir)
+  return ir
+end
 
-# The initial premise of literal_getproperty was in some ways inherently flawed, because for
-# getproperty it was intended that _pullback falls back to literal_getproperty, but we actually
-# want the opposite to happen, since Zygote should fall back to recursing into the getproperty
-# implementation by default. Users still want to define custom adjoints using only
-# literal_getproperty, though. We can't really have mutually recursive definitions here, so we
-# now always instrument getproperty as literal_getproperty, no matter whether the second
-# argument is a literal or not.
-function instrument_getproperty!(ir, v, ex, world)
+# Preserve custom literal_getproperty adjoints for runtime field names too. Other keys,
+# such as strings, may not be valid type parameters.
+dynamic_getproperty(x, p::Union{Symbol,Int}) = literal_getproperty(x, Val(p))
+dynamic_getproperty(x, p) = getproperty(x, p)
+
+function instrument_getproperty!(ir, v, ex)
   if is_getproperty(ex)
-    obj, prop = ex.args[2], ex.args[3]
-    if obj isa Module && prop isa QuoteNode && isconst_global(world, obj, unwrapquote(prop))
-      # Metaprogramming can generate getproperty(::Module, ...) calls.
-      # Like other types, these are type unstable without constprop.
-      # However, literal_getproperty's heuristic is also not general enough for modules.
-      # Thankfully, we can skip instrumenting these if they're const properties.
-      ex
-    elseif prop isa Union{QuoteNode,Integer}
-      ir[v] = xcall(Zygote, :literal_getproperty, obj, Val(unwrapquote(prop)))
+    obj, prop = ex.args[2], unwrapquote(ex.args[3])
+    if prop isa Union{Symbol,Int}
+      ir[v] = xcall(Zygote, :literal_getproperty, obj, Val(prop))
     else
-      f = insert!(ir, v, :(Val($(prop))))
-      ir[v] = xcall(Zygote, :literal_getproperty, obj, f)
+      ir[v] = xcall(Zygote, :dynamic_getproperty, obj, ex.args[3])
     end
   else
     ex
@@ -88,7 +102,7 @@ end
 
 is_literal_getfield(ex) =
   (iscall(ex, Core, :getfield) || iscall(ex, Base, :getfield)) &&
-  ex.args[3] isa Union{QuoteNode,Integer}
+  length(ex.args) == 3 && ex.args[3] isa Union{QuoteNode,Integer}
 
 # Here, only instrumenting getfield with literals is fine, since users should never have to
 # define custom adjoints for literal_getfield
@@ -124,8 +138,8 @@ function instrument_iterate!(ir, v, ex)
   end
 end
 
-function instrument_literals!(ir, v, ex, world)
-  ex = instrument_getproperty!(ir, v, ex, world)
+function instrument_literals!(ir, v, ex)
+  ex = instrument_getproperty!(ir, v, ex)
   ex = instrument_getfield!(ir, v, ex)
   ex = instrument_getindex!(ir, v, ex)
   ex = instrument_iterate!(ir, v, ex)
@@ -150,8 +164,8 @@ function instrument_global!(ir, v, ex, world)
   end
 end
 
-function instrument(ir::IR; world = Base.get_world_counter())
-  pr = Pipe(ir)
+function instrument(ir::IR; world = Base.get_world_counter(), bindings = GlobalRef[])
+  pr = Pipe(resolve_globals!(ir, world, bindings))
   for (v, st) in pr
     ex = st.expr
     if isexpr(ex, :foreigncall, :isdefined)
@@ -165,7 +179,7 @@ function instrument(ir::IR; world = Base.get_world_counter())
       pr[v] = true
     else
       ex = instrument_new!(pr, v, ex)
-      ex = instrument_literals!(pr, v, ex, world)
+      ex = instrument_literals!(pr, v, ex)
       ex = instrument_global!(pr, v, ex, world)
     end
   end
@@ -262,35 +276,22 @@ ignored_f(f) = f in (GlobalRef(Base, :not_int),
                      GlobalRef(Base, :kwerr),
                      GlobalRef(Core, :kwfunc),
                      GlobalRef(Core, :isdefined))
-ignored_f(ir, f) = ignored_f(f)
-ignored_f(ir, f::Variable) = ignored_f(get(ir, f, nothing))
 
-function ignored(ir, ex, world)
+function ignored(ir, ex)
   isexpr(ex, :call) || return false
   f = ex.args[1]
-  ignored_f(ir, f) && return true
-  if f isa Variable && haskey(ir, f)
-    f = ir[f].expr
-  end
-  if f == GlobalRef(Base, :getproperty) && length(ex.args) >= 3
-    obj, prop = ex.args[2], ex.args[3]
-    # Metaprogramming can generate getproperty(::Module, ...) calls.
-    # These are type unstable without constprop, which transforming to _pullback breaks.
-    # However, we can skip differentiating these if they're const properties.
-    obj isa Module && prop isa QuoteNode && isconst_global(world, obj, unwrapquote(prop)) && return true
-  end
-  return false
+  f isa Variable && haskey(ir, f) && (f = ir[f].expr)
+  return ignored_f(f)
 end
-ignored(ir, ex::Variable, world) = ignored(ir, ir[ex], world)
 
-function primal(ir::IR, world)
+function primal(ir::IR)
   pr = Pipe(ir)
   pbs = Dict{Variable,Variable}()
   argument!(pr, at = 1)
   cx = argument!(pr, Context, at = 2)
   for (v, st) in pr
     ex = st.expr
-    if isexpr(ex, :call) && !ignored(ir, ex, world)
+    if isexpr(ex, :call) && !ignored(ir, ex)
       yJ = insert!(pr, v, stmt(xcall(Zygote, :_pullback, cx, ex.args...),
                                line = ir[v].line))
       pr[v] = xgetindex(yJ, 1)
@@ -312,9 +313,9 @@ struct Primal
   pullbacks::Dict{Variable,Variable}
 end
 
-function Primal(ir::IR; varargs = nothing, world = Base.get_world_counter())
-  ir = instrument_broadcasts!(instrument(normalise!(ir); world))
-  pr, brs, pbs = primal(ir, world)
+function Primal(ir::IR; varargs = nothing, world = Base.get_world_counter(), bindings = GlobalRef[])
+  ir = instrument_broadcasts!(instrument(normalise!(ir); world, bindings))
+  pr, brs, pbs = primal(ir)
   Primal(expand!(ir), pr, varargs, brs, pbs)
 end
 
@@ -445,7 +446,10 @@ function adjoint(pr::Primal)
           branch!(eb, br.block, [xaccum(eb, ā...) for ā in ās]...)
           branches(rb)[k] = Branch(br, block = eb.id, args = [])
         else
-          br.args .= [xaccum(rb, ā...) for ā in ās]
+          # GPUArrays invalidates a broadcast into `br.args`
+          for (i, ā) in enumerate(ās)
+            br.args[i] = xaccum(rb, ā...)
+          end
         end
       end
     else # Backprop function arguments
@@ -484,8 +488,9 @@ struct Adjoint
   adjoint::IR
 end
 
-function Adjoint(ir::IR; varargs = nothing, normalise = true, world = Base.get_world_counter())
-  pr = Primal(ir; varargs, world)
+function Adjoint(ir::IR; varargs = nothing, normalise = true,
+                 world = Base.get_world_counter(), bindings = GlobalRef[])
+  pr = Primal(ir; varargs, world, bindings)
   adj = adjoint(pr) |> prune!
   if normalise
     permute!(adj, reverse_order(adj, length(blocks(pr.ir))))
