@@ -15,7 +15,10 @@ function edge!(m::IRTools.Meta, edge::Core.MethodInstance)
   return
 end
 
-function _generate_pullback(ctx, world, f, args...)
+# The generators and what they call are not specialized on the signature they generate code for, or
+# they would be compiled again for each one.
+
+function _generate_pullback(@nospecialize(ctx), world, @nospecialize(f), @nospecialize(args...))
   # Try using ChainRulesCore
   if is_kwfunc(f, args...)
     # if it is_kw then `args[1]` are the keyword args, `args[2]` is actual function
@@ -71,7 +74,7 @@ function forward_codeinfo(meta, forw)
   return update!(meta.code, forw)
 end
 
-function _generate_pullback_record(world, f, args...)
+function _generate_pullback_record(world, @nospecialize(f), @nospecialize(args...))
   T = Tuple{f,args...}
   g = try
     _generate_pullback_via_decomposition(T, world, :forward)
@@ -82,7 +85,8 @@ function _generate_pullback_record(world, f, args...)
   return forward_codeinfo(g...)
 end
 
-function _generate_callable_pullback(j::Type{<:Pullback{T}}, world, Δ) where T
+function _generate_callable_pullback(@nospecialize(j), world, @nospecialize(Δ))
+  T = j.parameters[1]
   ignore_sig(T) && return :nothing
   # `methodinstance` is the pullback object here, see below
   needs_typed_pullback(j) && return :(typed_pullback(methodinstance)(Δ))
@@ -123,24 +127,35 @@ function _forward_generator(world::UInt, source, ret)
   stub(world, source, ret)
 end
 
-_pullback_generator(world::UInt, source, self, ctx, f, args) =
-  _forward_generator(world, source, _generate_pullback(ctx, world, f, args...))
+function _pullback_generator(world::UInt, source, @nospecialize(self), @nospecialize(ctx), @nospecialize(f), @nospecialize(args))
+  T = Tuple{self,ctx,f,args...}
+  return @something cached_code(T, world) cache_code!(T, world,
+    _forward_generator(world, source, _generate_pullback(ctx, world, f, args...)))
+end
 
 @eval function _pullback(ctx::AContext, f, args...)
   $(Expr(:meta, :generated, _pullback_generator))
   $(Expr(:meta, :generated_only))
 end
 
-_pullback_record_generator(world::UInt, source, self, ctx, f, args) =
-  _forward_generator(world, source, _generate_pullback_record(world, f, args...))
+function _pullback_record_generator(world::UInt, source, @nospecialize(self), @nospecialize(ctx), @nospecialize(f), @nospecialize(args))
+  T = Tuple{self,ctx,f,args...}
+  return @something cached_code(T, world) cache_code!(T, world,
+    _forward_generator(world, source, _generate_pullback_record(world, f, args...)))
+end
 
 @eval function _pullback_record(ctx::AContext, f, args...)
   $(Expr(:meta, :generated, _pullback_record_generator))
   $(Expr(:meta, :generated_only))
 end
 
-function _callable_pullback_generator(world::UInt, source, self, Δ)
-  ret = _generate_callable_pullback(self, world, Δ)
+function _callable_pullback_generator(world::UInt, source, @nospecialize(self), @nospecialize(Δ))
+  T = Tuple{self,Δ}
+  return @something cached_code(T, world) cache_code!(T, world,
+    _backward_generator(world, source, _generate_callable_pullback(self, world, Δ)))
+end
+
+function _backward_generator(world::UInt, source, ret)
   if ret isa Core.CodeInfo
     if isdefined(Base, :__has_internal_change) && Base.__has_internal_change(v"1.12-alpha", :codeinfonargs)
       ret.nargs = 2

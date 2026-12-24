@@ -94,6 +94,25 @@ _, sback = Zygote._pullback(Context(), straight, 0.5, 2.0)
 @test Zygote.Pullback{typeof(sback).parameters[1], Any}(sback.t)(1.0) == sback(1.0)
 @test gradient(x -> gradient(straight, x, 2.0)[1], 0.5)[1] ≈ -sin(0.5) * cos(2.0)
 
+# #1817: large records are kept on the heap, unless they are bits
+@testset "boxed records" begin
+  record(back) = fieldtype(typeof(back), :t)
+  @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, (ntuple(float, 64), [1.0]))) <: Zygote.Boxed
+  @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, ntuple(float, 64))) == NTuple{64,Float64}
+
+  power5(v) = v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2]
+  power5(v, double) = (double && (v = 2v); v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2])
+  v = [0.5, 2.0]
+  ∇ = [5 * 0.5^4 * 2.0^5, 5 * 0.5^5 * 2.0^4]
+  _, back = @inferred Zygote._pullback(Context(), power5, v)
+  @test record(back) <: Zygote.Boxed
+  @test @inferred(back(1.0))[2] ≈ ∇
+  _, back = @inferred Zygote._pullback(Context(), power5, v, true)
+  @test record(back) <: Zygote.Boxed
+  @test gradient(power5, v, true)[1] ≈ 2^10 * ∇
+  @test gradient(v -> gradient(power5, v)[1][1], v)[1] ≈ [20 * 0.5^3 * 2.0^5, 25 * 0.5^4 * 2.0^4]
+end
+
 # #1784: in explicit mode, a function of types alone is a constant
 n, cback = Zygote._pullback(Context(), fieldcount, ComplexF64)
 @test n == 2 && cback(1) === nothing
@@ -325,8 +344,29 @@ end
 
 
     # Const properties on modules should be lowered as-is (not differentiated)
-    @test gradient(usesmod, 1)[1] == 1.0 broken=VERSION >= v"1.12"
-    @test @inferred(gradient(usesmod, 1))[1] == 1.0 broken=VERSION >= v"1.12"
+    @test @inferred(gradient(usesmod, 1))[1] == 1.0
+end
+
+module Qualified
+double(x) = 2x
+const w = [1.0, 2.0]
+v = [3.0, 4.0]
+module Nested
+triple(x) = 3x
+end
+end
+
+# The gradient of `M.f(x)` is that of `f(x)`, and as well inferred.
+@testset "qualified names (#1817)" begin
+  x = [5.0, 6.0]
+  @test @inferred(gradient(x -> sum(Qualified.double(x)), x)) == ([2.0, 2.0],)
+  @test @inferred(gradient(x -> sum(Qualified.Nested.triple(x)), x)) == ([3.0, 3.0],)
+  @test @inferred(gradient(x -> sum(Qualified.w .* Qualified.double.(x)), x)) == (2 * Qualified.w,)
+  @test gradient(x -> sum(Qualified.v .* x), x) == (Qualified.v,)
+  @test @inferred(gradient(t -> Base.getindex(t, 1), (1.0, 2f0))) == ((1.0, nothing),)
+
+  gs = gradient(() -> sum(Qualified.w .* x) + sum(Qualified.v .* x), Params([Qualified.w, Qualified.v]))
+  @test gs[Qualified.w] == gs[Qualified.v] == x
 end
 
 @testset "`getproperty` generator is not compiled per field name" begin
@@ -576,6 +616,18 @@ end
       push!(ir, :(rewritten))
     end
     @test [string(decompose(side)[2]) for side in sides] == uncached
+  end
+
+  @testset "generated code" begin
+    Δ = Float64
+    J = Zygote.Pullback{T,Tuple{}}
+    generate(world = w) = Zygote._callable_pullback_generator(world, LineNumberNode(1), J, Δ)
+    Zygote.clear_decompositions!()
+    code = generate()
+    @test Zygote.cached_code(Tuple{J,Δ}, w) !== nothing
+    reference = string(code.code)
+    empty!(code.code)
+    @test string(generate().code) == reference
   end
 
   @testset "worlds" begin

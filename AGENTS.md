@@ -49,11 +49,13 @@ Everything funnels through `_pullback(ctx, f, args...)`, a **generated function*
 1. **ChainRules first** (`src/compiler/chainrules.jl`): if a `ChainRulesCore.rrule` exists for the signature, use it. `has_chain_rrule` carefully handles `rrule` vs `no_rrule` opt-outs and attaches recompilation edges so newly-defined rules invalidate cached code.
 2. **Source transform otherwise**: fetch the lowered IR of `f(args...)`, run the adjoint transform in `src/compiler/reverse.jl` (this builds *two* IR fragments — the instrumented forward pass and the backward/pullback pass), then `src/compiler/emit.jl` lowers them into runnable IR. The forward pass returns `(y, Pullback{Tuple{typeof(f),...}}(data))`.
 
-`Pullback{S,T}` (defined in `interface.jl`) is a struct, because lowered IR can't hold a real closure. Calling it (`(j::Pullback)(Δ)`) hits a *second* generated function in `interface2.jl` that emits the backward code, using the captured `data`. The transform is recursive: the generated forward pass calls `_pullback` on every sub-call, so differentiation bottoms out at hand-written rules or ChainRules.
+`Pullback{S,T}` (defined in `interface.jl`) is a struct, because lowered IR can't hold a real closure. Calling it (`(j::Pullback)(Δ)`) hits a *second* generated function in `interface2.jl` that emits the backward code, using the captured `data`. Large `data` is kept on the heap (`Boxed`), as inline it would be copied into that of every caller, by code that is slow to compile; only bits stay inline, since GPU arrays store them. The transform is recursive: the generated forward pass calls `_pullback` on every sub-call, so differentiation bottoms out at hand-written rules or ChainRules.
+
+Inference runs the generators again for every constant it propagates, so what they return is cached until the world age moves (`cached_code` in `emit.jl`).
 
 `@code_adjoint f(x)` shows the transformed IR; `Zygote.@code_ir f(x)` shows the input IR. See `docs/src/internals.md` for a worked example of what the transform produces.
 
-Before the transform, `instrument_broadcasts!` (`reverse.jl`) rewrites nested dot-broadcasts such as `@. a * tanh(b) + c` into `zbroadcasted`/`zmaterialize` calls. Without GPU arrays these are `broadcasted`/`materialize`; with them, `src/lib/broadcast_fusion.jl` differentiates the tree as one broadcast of `Dual`s, keeping nodes with their own `rrule`/`@adjoint` separate.
+Before the transform, `resolve_globals!` (`reverse.jl`) replaces qualified names, which lower to `getproperty(M, :f)`, by the globals they refer to, and `instrument_broadcasts!` rewrites nested dot-broadcasts such as `@. a * tanh(b) + c` into `zbroadcasted`/`zmaterialize` calls. Without GPU arrays these are `broadcasted`/`materialize`; with them, `src/lib/broadcast_fusion.jl` differentiates the tree as one broadcast of `Dual`s, keeping nodes with their own `rrule`/`@adjoint` separate.
 
 ### Layout
 

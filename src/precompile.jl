@@ -10,7 +10,7 @@ using PrecompileTools: @setup_workload, @compile_workload
     end
     return r
   end
-  scaled(x; s = 2) = s * sum(abs2, x)
+  scaled(x; s = 2) = s * Base.sum(abs2, x) # a qualified name
   function tuplesum(t)
     s = zero(first(t))
     for a in t
