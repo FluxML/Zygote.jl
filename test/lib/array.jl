@@ -79,6 +79,27 @@ end
 end
 
 @testset "collect" begin
+    @testset "nested generators (#1808)" begin
+        x = [1.0, 2.0, 3.0]
+        f(x, a) = sum(map(t -> a * abs2(t), (x[i] for i in eachindex(x))))
+        @test gradient(f, x, 2.0) == (4x, 14.0)
+        @test gradient(x -> sum([abs2(t) for t in (x[i] for i in 1:3)]), x) == (2x,)
+
+        y, back = pullback(xs -> map(abs2, (t for t in xs)), Tuple(x))
+        @test y == x .^ 2
+        @test back(ones(3)) == (Tuple(2x),)
+        @test back(nothing) == (nothing,)
+        @test gradient(x -> sum(map(abs2, (t for t in x'))), x) == (2x,)
+
+        # A generator and the function mapped over it run alternately.
+        function interleaved(x)
+            n = Ref(0)
+            scale(t) = (n[] += 1; n[] * t)
+            sum(map(scale, (scale(t) for t in x)))
+        end
+        @test gradient(interleaved, x) == ([2.0, 12.0, 30.0],)
+    end
+
     @testset "Dict" begin
         d = Dict(1 => 5, 2 => 6)
         k = 2

@@ -320,6 +320,18 @@ _unthunk_whole(Δ::AbstractThunk) = unthunk_tangent(Δ)
   end
 end
 
+# Composition keeps the calls interleaved and gives the inner generator
+# a cotangent for each of its fields.
+function _collect_nested(g)
+  iter = g.iter.iter
+  # `∇map` needs an array of (value, pullback) pairs. Mapping over a tuple
+  # preserves the tuple, and a row vector would transpose each pair.
+  xs = iter isa Union{Tuple,NamedTuple,LinearAlgebra.AdjOrTransAbsVec} ? collect(iter) : iter
+  return collect(Base.Generator(g.f ∘ g.iter.f, xs))
+end
+_pullback(cx::AContext, ::typeof(collect), g::Base.Generator{<:Base.Generator}) =
+  _pullback(cx, _collect_nested, g)
+
 function _pullback(cx::AContext, ::typeof(collect), g::Base.Generator)
   giter, _keys = collect_if_dict(g.iter) # map is not defined for dictionaries
   y, map_pullback = ∇map(cx, g.f, giter)
@@ -597,7 +609,7 @@ function _scan_back(xs, steps, Δacc, Δys)
   rΔs = accumulate(_zip2(rsteps, rΔys); init = (nothing, Δacc, nothing)) do (_, δacc, _), ((_, back), δy)
     _nothing3(back(accum(δacc, δy)))
   end
-  Δop = reduce(accum, map(first, rΔs); init = nothing)
+  Δop = unbuffer(mapfoldl(first, accum!!, rΔs; init = nothing))
   Δxs = _project(xs, _reshape_as(map(last, _lazy_reverse(rΔs)), xs))
   return Δop, last(rΔs)[2], Δxs
 end
@@ -842,8 +854,13 @@ end
 # LinAlg Matrix Types
 # ===================
 
-@adjoint LinearAlgebra.LowerTriangular(A) = LowerTriangular(A), Δ->(LowerTriangular(Δ),)
-@adjoint LinearAlgebra.UpperTriangular(A) = UpperTriangular(A), Δ->(UpperTriangular(Δ),)
+for T in (:LowerTriangular, :UpperTriangular)
+  @eval @_adjoint_keepthunks function LinearAlgebra.$T(A)
+    back(Δ::EntryThunk{<:$T}) = (parent_entry(Δ),)
+    back(Δ) = ($T(unthunk_tangent(Δ)),)
+    return $T(A), back
+  end
+end
 @adjoint LinearAlgebra.UnitLowerTriangular(A) = UnitLowerTriangular(A), Δ->(UnitLowerTriangular(Δ)-I,)
 @adjoint LinearAlgebra.UnitUpperTriangular(A) = UnitUpperTriangular(A), Δ->(UnitUpperTriangular(Δ)-I,)
 
@@ -852,13 +869,14 @@ function _symmetric_back(Δ, uplo)
   return uplo == 'U' ? U .+ transpose(L) .- D : L .+ transpose(U) .- D
 end
 _symmetric_back(Δ::Diagonal, uplo) = Δ
+_symmetric_back(Δ::NamedTuple, uplo) = _symmetric_back(Δ.data, uplo)
 _symmetric_back(Δ::UpperTriangular, uplo) = collect(uplo == 'U' ? Δ : transpose(Δ))
 _symmetric_back(Δ::LowerTriangular, uplo) = collect(uplo == 'U' ? transpose(Δ) : Δ)
 
-@adjoint function Symmetric(A::AbstractMatrix, uplo=:U)
+@_adjoint_keepthunks function Symmetric(A::AbstractMatrix, uplo=:U)
   S = Symmetric(A, uplo)
-  back(Δ::AbstractMatrix) = (_symmetric_back(Δ, S.uplo), nothing)
-  back(Δ::NamedTuple) = (_symmetric_back(Δ.data, S.uplo), nothing)
+  back(Δ::EntryThunk{<:Symmetric}) = (parent_entry(Δ), nothing)
+  back(Δ) = (_symmetric_back(unthunk_tangent(Δ), S.uplo), nothing)
   return S, back
 end
 
@@ -869,6 +887,7 @@ function _hermitian_back(Δ, uplo)
   return uplo == 'U' ? U .+ L' - rD : L .+ U' - rD
 end
 _hermitian_back(Δ::Diagonal, uplo) = real.(Δ)
+_hermitian_back(Δ::NamedTuple, uplo) = _hermitian_back(Δ.data, uplo)
 function _hermitian_back(Δ::LinearAlgebra.AbstractTriangular, uplo)
   isreal(Δ) && return _symmetric_back(Δ, uplo)
   ŪL̄ = Δ .- Diagonal(_extract_imag(diag(Δ)))
@@ -879,10 +898,10 @@ function _hermitian_back(Δ::LinearAlgebra.AbstractTriangular, uplo)
   end
 end
 
-@adjoint function LinearAlgebra.Hermitian(A::AbstractMatrix, uplo=:U)
+@_adjoint_keepthunks function LinearAlgebra.Hermitian(A::AbstractMatrix, uplo=:U)
   H = Hermitian(A, uplo)
-  back(Δ::AbstractMatrix) = (_hermitian_back(Δ, H.uplo), nothing)
-  back(Δ::NamedTuple) = (_hermitian_back(Δ.data, H.uplo), nothing)
+  back(Δ::EntryThunk{<:Hermitian}) = (parent_entry(Δ), nothing)
+  back(Δ) = (_hermitian_back(unthunk_tangent(Δ), H.uplo), nothing)
   return H, back
 end
 

@@ -8,6 +8,12 @@ using FillArrays: Fill
 const HostArray{T} = Union{Array{T},Fill{T},SubArray{T,<:Any,<:Array},
   LinearAlgebra.Adjoint{T,<:Array},LinearAlgebra.Transpose{T,<:Array}}
 
+const StructuredMatrix = Union{Diagonal{<:Number,<:Vector},
+  Symmetric{<:Number,<:Matrix},Hermitian{<:Number,<:Matrix},
+  UpperTriangular{<:Number,<:Matrix},LowerTriangular{<:Number,<:Matrix}}
+const HostRowVector = Union{LinearAlgebra.Adjoint{<:Number,<:Vector},LinearAlgebra.Transpose{<:Number,<:Vector}}
+const ProjectedMatrix = Union{StructuredMatrix,HostRowVector}
+
 """
     IndexCotangent(x, project, dy, inds)
 
@@ -25,8 +31,9 @@ end
 
 const IndexThunk = Thunk{<:IndexCotangent}
 
-# For one entry of an array on the host, as `x[i]` or `view(x, i)`. It evaluates to a `OneElement`.
-const EntryThunk = Thunk{<:IndexCotangent{<:HostArray,<:Any,<:Any,<:Tuple{Vararg{Integer}}}}
+# For one entry on the host, as `x[i]` or `view(x, i)`. It evaluates to a projected `OneElement`.
+const EntryThunk{X<:Union{HostArray,StructuredMatrix}} =
+  Thunk{<:IndexCotangent{<:X,<:Any,<:Any,<:Tuple{Vararg{Integer}}}}
 
 """
     ElementCotangent(x, project, dy, ind)
@@ -80,8 +87,62 @@ end
 
 # Preserve the indices of offset axes, e.g. Fill(x, (-1:1,)).
 index_coordinates(x) = CartesianIndices(map(Base.IdentityUnitRange, axes(x)))
-index_adjoint(x::HostArray, dy, inds::Tuple{Vararg{Integer}}) =
+index_adjoint(x::Union{HostArray,StructuredMatrix}, dy, inds::Tuple{Vararg{Integer}}) =
   ProjectTo(x)(ChainRules.OneElement(only(dy), Tuple(index_coordinates(x)[inds...]), axes(x)))
+
+# Keep the parent's cotangent a OneElement through `adjoint` and `transpose`.
+function index_adjoint(x::HostRowVector, dy, inds::Tuple{Vararg{Integer}})
+  _, j = Tuple(CartesianIndices(x)[inds...])
+  op = x isa LinearAlgebra.Adjoint ? Base.adjoint : transpose
+  return op(ChainRules.OneElement(op(only(dy)), (j,), axes(parent(x))))
+end
+
+function index_projector(x)
+  p = ProjectTo(x)
+  return p isa ProjectTo{AbstractArray} ? identity : p
+end
+
+# Store just the diagonal, including when the read used a linear index.
+index_storage(x, T) = zeros(T, size(x))
+index_storage(x::Diagonal, T) = Diagonal(zeros(T, size(x, 1)))
+
+function addindex!(dx::Diagonal, dy, inds::Tuple{Vararg{Integer}})
+  i, j = Tuple(CartesianIndices(dx)[inds...])
+  i == j && (dx.diag[i] += only(dy))
+  return dx
+end
+
+# When the wrapper is constructed inside the loop, pass a single entry
+# through its constructor to the parent array.
+function parent_entry(t::EntryThunk)
+  c = t.f
+  dy = slice_cotangent(c)
+  dy isa AbstractZero && return nothing
+  i, j = Tuple(CartesianIndices(c.x)[c.inds...])
+  return parent_entry(c.x, only(dy), i, j)
+end
+
+parent_entry(x::Diagonal, d, i, j) =
+  ChainRules.OneElement(i == j ? d : zero(d), (i,), axes(x.diag))
+function parent_entry(x::Union{UpperTriangular,LowerTriangular}, d, i, j)
+  stored = x isa UpperTriangular ? i <= j : i >= j
+  return ChainRules.OneElement(stored ? d : zero(d), (i, j), axes(x))
+end
+function parent_entry(x::Union{Symmetric,Hermitian}, d, i, j)
+  reflected = x.uplo == 'U' ? i > j : i < j
+  if reflected
+    i, j = j, i
+    x isa Hermitian && (d = conj(d))
+  elseif x isa Hermitian && i == j
+    d = oftype(d, real(d))
+  end
+  return ChainRules.OneElement(d, (i, j), axes(x))
+end
+
+# ChainRules' `Diagonal` pullback calls `diag`, copying the whole vector.
+@static if isdefined(ChainRules, :_Diagonal_pullback)
+  (::ZBack{typeof(ChainRules._Diagonal_pullback)})(t::EntryThunk{<:Diagonal}) = (nothing, parent_entry(t))
+end
 
 # Rules may pass it to BLAS or an FFT, so are given an `Array` instead of a `OneElement`.
 wrap_chainrules_input(t::EntryThunk) = wrap_chainrules_input(t.f())
@@ -156,7 +217,8 @@ function _use_index_pullback(rule, f, args)
   return rule.method.module === ChainRules &&
     (rule.method.sig == Tuple{typeof(rrule), f, AbstractArray, Vararg} ||
      rule.method.sig == Tuple{typeof(rrule), typeof(view), AbstractArray, Integer, Vararg{Integer}}) &&
-    args[1] <: Union{HostArray{<:Number},AnyGPUArray{<:Number}}
+    (args[1] <: Union{HostArray{<:Number},AnyGPUArray{<:Number}} ||
+     args[1] <: StructuredMatrix && all(T -> T <: Union{Integer,CartesianIndex}, args[2:end]))
 end
 
 _index_pullback(_, f, args...) = ∇index(f, args...)

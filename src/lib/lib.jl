@@ -196,20 +196,23 @@ const BufferArray = Union{Array{<:Number},AbstractGPUArray{<:Number}}
 const ElementArray = Array{>:Nothing}
 
 """
-    AccumBuffer(data::Union{Array,AbstractGPUArray})
+    AccumBuffer(data, project=identity)
 
 A cotangent array allocated by `accum!!`, and referenced by nothing but the sum
 being accumulated, so that further cotangents can be added into it in place. Otherwise
 each `x[i]` in a loop would copy the whole cotangent of `x`.
 
 The reverse pass uses each partial sum once, and calls `unbuffer` on it before
-handing it to a pullback or returning it, so the buffer never escapes.
+handing it to a pullback or returning it, so the buffer never escapes. For
+wrapped arrays this is when `project` restores the structure of the sum.
 
 It is mutable to be allocated once, instead of boxed anew at each step of a loop.
 """
-mutable struct AccumBuffer{A<:Union{BufferArray,ElementArray}}
+mutable struct AccumBuffer{A<:Union{BufferArray,ElementArray,Diagonal},P}
   const data::A
+  const project::P
 end
+AccumBuffer(data) = AccumBuffer(data, identity)
 
 const ElementBuffer = AccumBuffer{<:ElementArray}
 
@@ -217,7 +220,7 @@ const ElementBuffer = AccumBuffer{<:ElementArray}
 _holds(S, T) = T <: S || (T <: Union{Tuple,NamedTuple} && any(F -> _holds(S, F), fieldtypes(T)))
 
 unbuffer(x) = x
-unbuffer(x::AccumBuffer) = x.data
+unbuffer(x::AccumBuffer) = x.project(x.data)
 unbuffer(x::ElementBuffer) = _narrow(x.data)
 unbuffer(x::NamedTuple) = map(unbuffer, x)
 @generated unbuffer(x::Tuple) = _holds(AccumBuffer, x) ? :(map(unbuffer, x)) : :x
@@ -244,7 +247,7 @@ accum!!(x::DeferredThunk, y::DeferredThunk, zs::DeferredThunk...) = defer(accum,
 accum!!(x::AccumBuffer, y) = _add!!(x, y)
 @inline accum!!(x::AccumBuffer, y::EntryThunk) = _add!!(x, y)
 accum!!(x, y::AccumBuffer) = _add!!(y, x)
-accum!!(x::AccumBuffer, y::AccumBuffer) = _add!!(x, y.data)
+accum!!(x::AccumBuffer, y::AccumBuffer) = _add!!(x, unbuffer(y))
 accum!!(x::AccumBuffer, ::Nothing) = x
 accum!!(::Nothing, y::AccumBuffer) = y
 
@@ -323,6 +326,15 @@ _own(x::AbstractThunk) = _own(_unthunk(x))
 _own(x::BufferArray) = AccumBuffer(copy(x))
 _own(x::ChainRules.OneElement) = _own_new(_dense(x))
 _own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
+# Project the sum once. Projecting each entry of e.g. a Symmetric matrix
+# would allocate a whole matrix per read.
+function _own(t::EntryThunk{ProjectedMatrix})
+  c = t.f
+  dy = slice_cotangent(c)
+  dy isa AbstractZero && return nothing
+  dx = index_storage(c.x, eltype(dy))
+  return AccumBuffer(addindex!(dx, dy, c.inds), index_projector(c.x))
+end
 _own(t::IndexSumThunk) = _own(t.f)
 _own(t::ElementThunk) = (dx = element_adjoint(t.f); dx === nothing ? nothing : AccumBuffer(dx))
 _own(s::IndexSum) = foldl(_add!!, Base.tail(s.terms); init=_own(first(s.terms)))
@@ -344,14 +356,15 @@ _add!!(b::AccumBuffer, y::IndexSumThunk) = foldl(_add!!, y.f.terms; init=b)
   dy = slice_cotangent(c)
   dy isa AbstractZero && return b
   if axes(dx) == axes(c.x) && promote_type(eltype(dx), eltype(dy)) == eltype(dx) &&
-     (dx isa AbstractGPUArray) == (c.x isa AnyGPUArray) && ProjectTo(c.x) isa ProjectTo{AbstractArray}
+     (dx isa AbstractGPUArray) == (c.x isa AnyGPUArray) && b.project === index_projector(c.x)
     addindex!(dx, dy, c.inds)
     return b
   end
-  return _buffer(dx, index_adjoint(c.x, dy, c.inds))
+  return _buffer(unbuffer(b), index_adjoint(c.x, dy, c.inds))
 end
-_add!!(b::AccumBuffer, y) = accum(b.data, y)
+_add!!(b::AccumBuffer, y) = accum(unbuffer(b), y)
 function _add!!(b::AccumBuffer, y::AbstractArray)
+  b.project === identity || return _buffer(unbuffer(b), y)
   x = b.data
   # `add!!` adds a `OneElement` (from scalar `getindex`) in O(1).
   if ChainRulesCore.is_inplaceable_destination(x) && axes(x) == axes(y) &&
