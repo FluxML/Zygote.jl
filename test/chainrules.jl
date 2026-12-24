@@ -3,6 +3,7 @@ using ChainRulesTestUtils
 using Zygote: ZygoteRuleConfig
 using LinearAlgebra
 using FillArrays: Fill
+using JLArrays: JLArray
 using LogExpFunctions: logaddexp
 
 @testset "ChainRules integration" begin
@@ -312,6 +313,94 @@ using LogExpFunctions: logaddexp
             @test Zygote.gradient(x -> f_notimplemented(only(x)), (0.1,)) === (nothing,)
             @test Zygote.gradient(x -> f_notimplemented(only(x)), [0.1]) === (nothing,)
         end
+    end
+
+    @testset "scalar rules in broadcasts (#1814)" begin
+        guarded(x) = iszero(x) ? zero(x) : x^2 / x
+        @scalar_rule guarded(x) one(x)
+        x = [0.0, 0.5]
+        # JLArrays take the path of GPU broadcasts, with nested ones fused
+        for A in (identity, JLArray), T in (Float64, Float32)
+            xA = A(T.(x))
+            y, (dx,) = withgradient(x -> sum(guarded.(x)), xA)
+            @test y === T(0.5)
+            @test dx isa typeof(xA) && Array(dx) == [1, 1]
+            y, (dx,) = withgradient(x -> sum(2 .* guarded.(x .* x) .+ x), xA)
+            @test y === T(1)
+            @test dx isa typeof(xA) && Array(dx) == [1, 3]
+        end
+
+        # rules that aren't the derivative, to tell which is used
+        scaled(x, y) = x * y
+        @scalar_rule scaled(x, y) (10y, 100x)
+        handwritten(x) = x^2
+        ChainRulesCore.rrule(::typeof(handwritten), x::Real) =
+            x^2, Δ -> (NoTangent(), @thunk(100.0 * Δ))
+        configured(x) = x^2
+        ChainRulesCore.rrule(::RuleConfig{>:HasReverseMode}, ::typeof(configured), x::Real) =
+            x^2, Δ -> (NoTangent(), 100Δ)
+        for A in (identity, JLArray)
+            x, y = A([1.0, 2.0]), A([3.0, 4.0])
+            @test map(Array, gradient((x, y) -> sum(scaled.(x, y)), x, y)) == ([30, 40], [100, 200])
+            dx, dy = gradient((x, y) -> sum(scaled.(x, y)), x, 3.0)
+            @test Array(dx) == [30, 30] && dy == 300
+            @test Array(gradient(x -> sum(scaled.(x, 3)), x)[1]) == [30, 30]
+            @test Array(gradient(x -> sum(configured.(x)), x)[1]) == [100, 100]
+            # the rule's `Float64` doesn't leak
+            y, (dx,) = withgradient(x -> sum(handwritten.(x)), A([1f0, 2f0]))
+            @test y === 5f0
+            @test eltype(dx) == Float32 && Array(dx) == [100, 100]
+        end
+
+        # integer values stay so
+        halved(x) = 2x
+        ChainRulesCore.rrule(::typeof(halved), x::Real) = 2x, Δ -> (NoTangent(), Δ / 2)
+        y, back = pullback(x -> halved.(x), [1, 2])
+        @test y isa Vector{Int} && y == [2, 4]
+        @test back([1.0, 1.0]) == ([0.5, 0.5],)
+
+        # complex, neither holomorphic nor real-valued
+        mixed(z, x) = conj(z) * x
+        ChainRulesCore.rrule(::typeof(mixed), z::Complex, x::Real) =
+            conj(z) * x, Δ -> (NoTangent(), 10 * conj(Δ) * x, 10 * real(conj(Δ) * conj(z)))
+        z, x, Δ = [1.0 + 2im, 3.0 - 1im], [2.0, -1.0], [1.0 - 1im, 2.0 + 3im]
+        y, back = pullback((z, x) -> mixed.(z, x), z, x)
+        @test y == conj.(z) .* x
+        dz, dx = back(Δ)
+        @test dz ≈ 10 .* conj.(Δ) .* x
+        @test dx ≈ 10 .* real.(conj.(Δ) .* conj.(z))
+
+        # a rule defined later, and an opted out one
+        late(x) = x^2
+        glate(x) = gradient(x -> sum(late.(x)), x)[1]
+        @test glate([1.0, 2.0]) == [2, 4]
+        ChainRulesCore.rrule(::typeof(late), x::Real) = late(x), Δ -> (NoTangent(), 100Δ)
+        @test glate([1.0, 2.0]) == [100, 100]
+        ChainRulesCore.@opt_out rrule(::typeof(late), x::Float64)
+        @test glate([1.0, 2.0]) == [2, 4]
+
+        # ChainRules' own, where ForwardDiff's derivative is `NaN`
+        @test gradient((x, y) -> sum(hypot.(x, y)), [0.0, 3.0], [0.0, 4.0])[1] ≈ [0, 0.6]
+
+        # without cotangents, the backward pass ends there
+        rounded(x) = round(x)
+        @scalar_rule rounded(x) true
+        constant(x) = x^2
+        @non_differentiable constant(::Any)
+        for A in (identity, JLArray)
+            x = A([0.3, 1.7])
+            @test Array(gradient(x -> sum(rounded.(x)), x)[1]) == [1, 1]
+            @test gradient(x -> sum(constant.(x)), x) == (nothing,)
+            @test gradient(x -> sum(abs2, constant.(x)), complex(x)) == (nothing,)
+            @test gradient(x -> sum(floor.(x)), x) == (nothing,)
+        end
+
+        # a function that `Dual`s make type unstable
+        y, (dx,) = withgradient(x -> sum((x -> x > 0 ? x : 0.0).(x)), [-1.0, 2.0])
+        @test y === 2.0
+        @test something.(dx, 0.0) == [0, 1]
+
+        @test Zygote.hessian(x -> sum(guarded.(x) .^ 2), [0.5, 1.0]) ≈ [2 0; 0 2]
     end
 
     # https://github.com/FluxML/Zygote.jl/issues/1234

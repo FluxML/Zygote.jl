@@ -220,7 +220,7 @@ end
 # Predicates see plain values, as in the `Bool` path of the unfused broadcast: ForwardDiff breaks ties
 # between `Dual`s using their partials (#1597).
 @inline function _zcall(f::F, args::Vararg{Any,N}) where {F,N}
-  y = f(args...)
+  y = F <: ZDualRules ? f(args...) : _dual_call(f, args...)
   y isa Bool && return f(map(_zvalue, args)...)
   return _znanguard(y, args...)
 end
