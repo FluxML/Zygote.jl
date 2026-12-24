@@ -49,6 +49,8 @@ function _generate_pullback(@nospecialize(ctx), world, @nospecialize(f), @nospec
       impl = _index_pullback
     elseif _use_element_pullback(rule, f, args)
       impl = _element_pullback
+    elseif _use_scan_pullback(rule, f, args)
+      impl = _scan_pullback
     else
       return :($chain_rrule_f(ZygoteRuleConfig(ctx), f, args...))
     end

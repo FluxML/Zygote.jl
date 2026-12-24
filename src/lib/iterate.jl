@@ -30,8 +30,7 @@ iterator_cotangent(I, dx) = dx
 _pullback(cx::AContext, ::typeof(iterate), x::Array) = _pullback(cx, iterate, x, 1)
 _pullback(cx::AContext, ::typeof(iterate), x::Array, i::Int) = iterate(x, i), EntryPullback(Array, cx, x, i)
 
-const HostWrapper = Union{StructuredMatrix,SubArray{<:Any,<:Any,<:Array},
-  LinearAlgebra.Adjoint{<:Any,<:Array},LinearAlgebra.Transpose{<:Any,<:Array}}
+const HostWrapper = Union{StructuredMatrix,SubArray{<:Any,<:Any,<:Array},Flipped{<:Any,<:ArrayOrView}}
 
 _pullback(cx::AContext, ::typeof(iterate), x::HostWrapper) =
   iterate(x), EntryPullback(HostWrapper, cx, x, 1)

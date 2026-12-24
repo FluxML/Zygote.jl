@@ -243,6 +243,9 @@ accum!!(x::Union{AbstractArray,AbstractThunk}, y::Union{AbstractArray,AbstractTh
 accum!!(x::AbstractThunk, y::AbstractThunk) =
   x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : defer(_buffer, x, y)
 accum!!(x::DeferredThunk, y::DeferredThunk, zs::DeferredThunk...) = defer(accum, x, y, zs...)
+# Kept as entries for the pullback of the wrapper, see `wrapper_cotangent`
+accum!!(x::EntryThunk{<:FlippedOrProjected}, y::EntryThunk{<:FlippedOrProjected}, zs::EntryThunk{<:FlippedOrProjected}...) =
+  Thunk(IndexSum((x, y, zs...)))
 
 accum!!(x::AccumBuffer, y) = _add!!(x, y)
 @inline accum!!(x::AccumBuffer, y::EntryThunk) = _add!!(x, y)
@@ -316,6 +319,7 @@ _mightalias(z, x) = x isa AbstractArray && Base.mightalias(z, x)
 _accum_indexed(x::IndexedCotangent, y) = _accum_indexed(y, x)
 _accum_indexed(x::IndexedCotangent, y::IndexedCotangent) = _add!!(_own(x), y)
 function _accum_indexed(x, y::IndexedCotangent)
+  y isa EntryCotangent{<:ProjectedMatrix} && return _add!!(_own(y), _unthunk(x))
   b = _own(x)
   return b isa AccumBuffer ? _add!!(b, y) : _add!!(_own(y), b)
 end
@@ -328,13 +332,7 @@ _own(x::ChainRules.OneElement) = _own_new(_dense(x))
 _own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
 # Project the sum once. Projecting each entry of e.g. a Symmetric matrix
 # would allocate a whole matrix per read.
-function _own(t::EntryThunk{ProjectedMatrix})
-  c = t.f
-  dy = slice_cotangent(c)
-  dy isa AbstractZero && return nothing
-  dx = index_storage(c.x, eltype(dy))
-  return AccumBuffer(addindex!(dx, dy, c.inds), index_projector(c.x))
-end
+_own(t::Union{Thunk{<:IndexCotangent{<:ProjectedMatrix}},Thunk{<:IndexCotangent{<:Any,ParentEntry}}}) = entry_buffer(t.f)
 _own(t::IndexSumThunk) = _own(t.f)
 _own(t::ElementThunk) = (dx = element_adjoint(t.f); dx === nothing ? nothing : AccumBuffer(dx))
 _own(s::IndexSum) = foldl(_add!!, Base.tail(s.terms); init=_own(first(s.terms)))
@@ -356,15 +354,18 @@ _add!!(b::AccumBuffer, y::IndexSumThunk) = foldl(_add!!, y.f.terms; init=b)
   dy = slice_cotangent(c)
   dy isa AbstractZero && return b
   if axes(dx) == axes(c.x) && promote_type(eltype(dx), eltype(dy)) == eltype(dx) &&
-     (dx isa AbstractGPUArray) == (c.x isa AnyGPUArray) && b.project === index_projector(c.x)
-    addindex!(dx, dy, c.inds)
-    return b
+     (dx isa AbstractGPUArray) == (c.x isa AnyGPUArray)
+    project = index_projector(c.x)
+    if b.project === project || b.project === identity
+      addindex!(dx, dy, c.inds)
+      return b.project === project ? b : AccumBuffer(dx, project)
+    end
   end
   return _buffer(unbuffer(b), index_adjoint(c.x, dy, c.inds))
 end
 _add!!(b::AccumBuffer, y) = accum(unbuffer(b), y)
 function _add!!(b::AccumBuffer, y::AbstractArray)
-  b.project === identity || return _buffer(unbuffer(b), y)
+  b.project === identity || return _add_projected!!(b, y)
   x = b.data
   # `add!!` adds a `OneElement` (from scalar `getindex`) in O(1).
   if ChainRulesCore.is_inplaceable_destination(x) && axes(x) == axes(y) &&
@@ -380,6 +381,17 @@ function _add!!(b::AccumBuffer{<:AbstractGPUArray{<:Number}}, y::AbstractArray)
   _on_gpu(y) && axes(x) == axes(y) && promote_type(eltype(x), eltype(y)) == eltype(x) ||
     return _buffer(x, y)
   x .+= y
+  return b
+end
+
+# `project` is linear, so can wait for the end of the sum here too.
+function _add_projected!!(b::AccumBuffer, y)
+  x = b.data
+  axes(x) == axes(y) && eltype(y) <: Number && !(y isa AnyGPUArray) || return _buffer(unbuffer(b), y)
+  x isa Diagonal && (y = Diagonal(y))
+  promote_type(eltype(x), eltype(y)) == eltype(x) || return AccumBuffer(x + y, b.project)
+  x isa Diagonal ? (x.diag .+= y.diag) :
+    ChainRulesCore.is_inplaceable_destination(x) ? add!!(x, y) : (x .+= y)
   return b
 end
 
@@ -604,6 +616,15 @@ end
 
 unapply(t, xs) = _unapply(t, xs)[1]
 
+# Whether iterating a `T` calls the function of a generator
+_generates(::Type) = false
+_generates(::Type{<:Base.Generator}) = true
+_generates(::Type{<:Iterators.Enumerate{I}}) where {I} = _generates(I)
+_generates(::Type{<:Iterators.Take{I}}) where {I} = _generates(I)
+_generates(::Type{<:Union{Iterators.Zip{Is},Iterators.ProductIterator{Is}}}) where {Is} = any(_generates, fieldtypes(Is))
+@generated _has_generator(x) = _generates(x)
+@generated _any_generator(args::Tuple) = any(_generates, fieldtypes(args))
+
 # Calling the builtin directly avoids the inference recursion limit that the
 # Core._apply wrapper can trigger in nested splats (#1810).
 @_adjoint_keepthunks! function Core._apply(f, args...)
@@ -617,12 +638,25 @@ unapply(t, xs) = _unapply(t, xs)[1]
 end
 
 @_adjoint_keepthunks! function Core._apply_iterate(::typeof(iterate), f, args...)
+  _any_generator(args) && return _splat_generators_pullback(__context__, f, args)
   y, back = Core._apply_iterate(iterate, _pullback, (__context__, f), args...)
   st = map(_empty, args)
   y, function (Δ)
     Δ = back(Δ)
     Δ === nothing ? nothing :
       (nothing, first(Δ), unapply(st, _tail(Δ))...)
+  end
+end
+
+# A splatted generator is collected first, see `_collect_generators`.
+function _splat_generators_pullback(cx, f, args)
+  xs_backs = map(arg -> _pullback(cx, _collect_if_generator, arg), args)
+  y, back = _pullback(cx, Core._apply_iterate, iterate, f, map(first, xs_backs)...)
+  return y, function (Δ)
+    dxs = back(Δ)
+    dxs === nothing && return nothing
+    dargs = map((x_back, dx) -> gradindex(last(x_back)(dx), 2), xs_backs, Base.tail(Base.tail(Base.tail(dxs))))
+    return (nothing, dxs[3], dargs...)
   end
 end
 
