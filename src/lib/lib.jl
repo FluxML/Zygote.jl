@@ -146,7 +146,7 @@ _unthunked(f, xs...) = f(map(_unthunk, xs)...)
 
 `f(unthunk.(xs)...)`, deferred if it is a number: the cotangent of a scalar is often a
 reduction (read back to the host on a GPU) that is then dropped, being that of a constant.
-So is an array if all `xs` were deferred by Zygote, as the cotangents of data used twice
+So is an array if all `xs` were deferred by Zygote, as the cotangents of data used repeatedly
 in broadcasts (#1722), but not by rules, as those of the weights of `W * x` in a loop.
 """
 function defer(f::F, xs::Vararg{Any,N}) where {F,N}  # specialized, for `promote_op` to be inferred
@@ -239,7 +239,7 @@ accum!!(x::Union{AbstractArray,AbstractThunk}, y::Union{AbstractArray,AbstractTh
   x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : _buffer(_unthunk(x), _unthunk(y))
 accum!!(x::AbstractThunk, y::AbstractThunk) =
   x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : defer(_buffer, x, y)
-accum!!(x::DeferredThunk, y::DeferredThunk) = defer(accum, x, y)
+accum!!(x::DeferredThunk, y::DeferredThunk, zs::DeferredThunk...) = defer(accum, x, y, zs...)
 
 accum!!(x::AccumBuffer, y) = _add!!(x, y)
 @inline accum!!(x::AccumBuffer, y::EntryThunk) = _add!!(x, y)
