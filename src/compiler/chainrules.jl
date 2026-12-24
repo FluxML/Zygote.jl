@@ -235,9 +235,12 @@ end
 The pullback of a rule of numbers, such as `inv` or `-`. Given a thunk, it returns
 thunks sharing one evaluation of `back`, so that the incoming cotangent is not computed
 if those of the arguments are dropped, being those of constants (#1741).
+
+The type parameter is the type of the field, as Adapt assumes when it rebuilds a callable
+struct for a GPU broadcast, as in that of a `Fill` (#1790).
 """
-struct ScalarZBack{F} <: Function
-  back::ZBack{F}
+struct ScalarZBack{B<:ZBack} <: Function
+  back::B
 end
 @inline (s::ScalarZBack)(dy) = s.back(dy)
 (s::ScalarZBack)(dy::AbstractThunk) = defer_pullback(s.back, dy)
