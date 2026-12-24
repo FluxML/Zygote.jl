@@ -141,12 +141,26 @@ function typed_record!(forw, T)
   return forw
 end
 
+@static if !isdefined(Base, :lookup_binding_partition)
+  @inline function checked_record(t, n)
+    length(t) == n || error("The pullback record has changed. Call Zygote.refresh() and recompute the gradient.")
+    return t
+  end
+
+  _pullback(::AContext, ::typeof(checked_record), t, n) =
+    checked_record(t, n), Δ -> (nothing, Δ, nothing)
+end
+
 function reverse_stacks!(adj, stks)
   ir = adj.adjoint
   entry = block(ir, length(blocks(adj.primal)))
   self = argument!(entry, at = 1)
   t = pushfirst!(entry, xcall(:getfield, self, QuoteNode(:t)))
   t = insertafter!(ir, t, xcall(Zygote, :unbox, t))
+  @static if !isdefined(Base, :lookup_binding_partition)
+    # Defining a global can change the pullback layout without invalidating the forward pass.
+    t = insertafter!(ir, t, xcall(Zygote, :checked_record, t, length(stks)))
+  end
   repl = Dict()
   for (i, (b′, α, kind)) in enumerate(stks)
     if kind === :stack

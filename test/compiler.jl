@@ -593,6 +593,20 @@ calls_later_helper_1680(x) = later_helper_1680(x)
   @test back.t isa Tuple{Zygote.Pullback{Tuple{typeof(later_helper_1680), Float64}}}
 end
 
+calls_missing_helper_1822(x) = missing_helper_1822(x)
+@test_throws UndefVarError gradient(calls_missing_helper_1822, 1.0)
+missing_helper_1822(x) = 17x
+
+@testset "gradients after defining a missing function" begin
+  if !isdefined(Base, :lookup_binding_partition)
+    @test_throws "Zygote.refresh()" gradient(calls_missing_helper_1822, 1.0)
+    Zygote.refresh()
+  end
+  @test Base.invokelatest(gradient, calls_missing_helper_1822, 1.0) == (17.0,)
+  _, back = Base.invokelatest(Zygote._pullback, Context(), calls_missing_helper_1822, 1.0)
+  @test back.t isa Tuple{Zygote.Pullback{Tuple{typeof(missing_helper_1822), Float64}}}
+end
+
 @testset "gradients through code compiled during precompilation" begin
   mktempdir() do dir
     mkpath(joinpath(dir, "ZygotePrecompile1680", "src"))
