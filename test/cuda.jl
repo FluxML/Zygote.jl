@@ -336,6 +336,21 @@ end
   @test gradient(s -> sum(mul.(cu(F), s)), 2f0)[1] ≈ sum(F)
 end
 
+@testset "second-order GPU broadcasts (#1827)" begin
+  f(x, y) = x * y + 1
+  loss(x, y) = sum(abs2, f.(x, y))
+  grad_x(x, y) = first(gradient(loss, x, y))
+  x = cu(Float32[1, 2])
+
+  g = gradient((x, y) -> sum(grad_x(x, y)), x, cu(Float32[3, 4]))
+  @test map(collect, g) == (Float32[18, 32], Float32[14, 34])
+
+  dx, dz = gradient((x, z) -> sum(abs2, grad_x(x, z)), x, cu(ComplexF32[im, 2]))
+  @test dx isa CuArray{Float32}
+  @test dz isa CuArray{ComplexF32}
+  @test (collect(dx), collect(dz)) == (Float32[8, 320], ComplexF32[8 + 16im, 720])
+end
+
 # Nested dot-broadcasts are differentiated as one broadcast of `Dual`s, but for nodes with their own rules. #1695
 fusedact(x) = x > 0 ? x : x / 10
 function ChainRulesCore.rrule(::typeof(Broadcast.broadcasted), ::typeof(fusedact), x::AbstractArray{<:Real})
