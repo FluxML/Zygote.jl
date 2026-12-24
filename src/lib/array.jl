@@ -343,8 +343,6 @@ function reconstruct_if_dict(x̄, _keys)
   return d̄
 end
 
-@_adjoint_keepthunks iterate(r::UnitRange, i...) = iterate(r, i...), _ -> nothing
-
 # Iterators
 
 @adjoint function enumerate(xs)

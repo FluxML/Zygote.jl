@@ -53,7 +53,7 @@ end
 const IndexSumThunk = Thunk{<:IndexSum}
 const IndexedCotangent = Union{SingleIndexCotangent,IndexSumThunk}
 
-(s::IndexSum)() = unbuffer(_own(s))
+(s::IndexSum)() = wrap_chainrules_input(unbuffer(_own(s)))
 
 function (c::IndexCotangent)()
   dy = slice_cotangent(c)
@@ -86,7 +86,11 @@ index_adjoint(x::HostArray, dy, inds::Tuple{Vararg{Integer}}) =
 # Rules may pass it to BLAS or an FFT, so are given an `Array` instead of a `OneElement`.
 wrap_chainrules_input(t::EntryThunk) = wrap_chainrules_input(t.f())
 
-function (c::ElementCotangent)()
+# A thunk gives the tangents of ChainRules, whose `ProjectTo` may be composed with it
+(c::ElementCotangent)() = wrap_chainrules_input(element_adjoint(c))
+unthunk_tangent(t::ElementThunk) = element_adjoint(t.f)
+
+function element_adjoint(c::ElementCotangent)
   dy = element_cotangent(c)
   dy === nothing && return nothing
   dx = fill!(similar(c.x, Union{Nothing,typeof(dy)}), nothing)
@@ -97,10 +101,6 @@ end
 element_cotangent(c::ElementCotangent) = _project_element(c.project, _unthunk(c.dy))
 _project_element(project, dy) = wrap_chainrules_output(project(wrap_chainrules_input(dy)))
 _project_element(::typeof(identity), dy) = dy
-
-# Its entries follow Zygote's conventions already
-unthunk_tangent(t::ElementThunk) = t.f()
-wrap_chainrules_input(t::ElementThunk) = wrap_chainrules_input(t.f())
 
 # `b.data[i] += dy`, in a new buffer if `b.data` can't hold it
 addelement!!(b, ::Nothing, i) = b
@@ -150,25 +150,6 @@ function ∇element(x::Array, inds::Vararg{Integer,N}) where {N}
   end
   return y, element_back
 end
-
-# Differentiating the code of `iterate` would record its bounds check and the arithmetic of its
-# state at each step of a loop. The pullback has the same type whether or not the loop ends there,
-# so that the stack it is recorded in stays typed.
-struct ArrayIteratePullback{C<:AContext,X<:Array}
-  cx::C
-  x::X
-  i::Int
-end
-
-function (b::ArrayIteratePullback)(Δ)
-  Δ === nothing && return nothing
-  _, back = _pullback(b.cx, getindex, b.x, b.i)
-  dxs = back(Δ[1])
-  return dxs === nothing ? nothing : (nothing, dxs[2], nothing)
-end
-
-_pullback(cx::AContext, ::typeof(iterate), x::Array, i::Int) = iterate(x, i), ArrayIteratePullback(cx, x, i)
-_pullback(cx::AContext, ::typeof(iterate), x::Array) = _pullback(cx, iterate, x, 1)
 
 function _use_index_pullback(rule, f, args)
   rule === nothing && return false

@@ -211,10 +211,49 @@ import ForwardDiff
     back(i) = Zygote._pullback(Zygote.Context(), iterate, ones(2), i)[2]
     @test typeof(back(2)) == typeof(back(3))
     @test back(3)(nothing) === nothing
+  end
 
+  @testset "loops over $name" for (name, f, dx, ddx) in [
+      # the gradient of `f`, and that of its sum, at x = [1, 2, 3]
+      ("an array", x -> by_iterate(v -> v^3, x), [3, 12, 27], [6, 12, 18]),
+      ("eachindex", x -> by_iterate(i -> x[i]^3, eachindex(x)), [3, 12, 27], [6, 12, 18]),
+      ("a step range", x -> by_iterate(i -> x[i]^3, 3:-2:1), [3, 0, 27], [6, 0, 18]),
+      ("enumerate", x -> by_iterate(((i, v),) -> i * v^3, enumerate(x)), [3, 24, 81], [6, 24, 54]),
+      ("pairs", x -> by_iterate(((i, v),) -> i * v^3, pairs(x)), [3, 24, 81], [6, 24, 54]),
+      ("pairs, by field", x -> by_iterate(p -> p.first * p.second^3, pairs(x)), [3, 24, 81], [6, 24, 54]),
+      ("zip", x -> by_iterate(((a, b),) -> a * b^2, zip(x, x)), [3, 12, 27], [6, 12, 18]),
+      ("zip with a range", x -> by_iterate(((a, i),) -> i * a^3, zip(x, 1:2)), [3, 24, 0], [6, 24, 0]),
+      ("enumerate and zip", x -> by_iterate(((i, (a, b)),) -> i * a * b^2, enumerate(zip(x, x))), [3, 24, 81], [6, 24, 54]),
+      ("reverse", x -> by_iterate(v -> v^3, Iterators.reverse(x)), [3, 12, 27], [6, 12, 18]),
+      ("a view", x -> by_iterate(v -> v^3, view(x, 2:3)), [0, 12, 27], [0, 12, 18]),
+      ("a transpose", x -> by_iterate(v -> v^3, transpose(x)), [3, 12, 27], [6, 12, 18]),
+    ]
+    x = [1.0, 2.0, 3.0]
+    @test gradient(f, x)[1] == dx
+    @test gradient(x -> sum(gradient(f, x)[1]), x)[1] == ddx
+    name == "a transpose" && continue  # quadratic, as the gradient of an entry is projected (#1808)
+    y = rand(4000)
+    gradient(f, y)
+    @test @allocated(gradient(f, y)) < 200 * sizeof(y)  # not an array like `y` per entry
+  end
+
+  @testset "second derivatives of loops over arrays of arrays and structs" begin
     second(f, xs) = gradient(xs -> sum(sum, gradient(xs -> by_iterate(f, xs), xs)[1]), xs)[1]
-    @test second(x -> x^3, [1.0, 2.0]) == [6.0, 12.0]
     @test second(x -> sum(x .^ 3), [[1.0, 2.0], [3.0, 4.0]]) == [[6.0, 12.0], [18.0, 24.0]]
+
+    # as the layers of Flux's `Chain`, whose gradient is projected (FluxML/Flux.jl#1957)
+    layers = [(w = [1.0 2.0; 3.0 4.0], b = [1.0, 2.0])]
+    apply(m, x) = (for l in m.layers; x = l.w * x .+ l.b; end; sum(abs2, x))
+    second_w(m) = gradient(m -> sum(abs2, gradient(m -> apply(m, ones(2)), m)[1].layers[1].w), m)[1]
+    @test second_w((; layers)).layers[1] == second_w((; layers = Tuple(layers))).layers[1]
+  end
+
+  @testset "a tuple of arrays in a loop" begin
+    f(t) = (s = 0.0; for i in eachindex(t[1]); s += t[1][i] * t[2].x[i]; end; s)
+    t = (rand(2000), (x = rand(2000),))
+    @test gradient(f, t) == ((t[2].x, (x = t[1],)),)
+    @test @allocated(gradient(f, t)) < 200 * sizeof(t[1])  # not an array like `t[1]` per step
+    @test Zygote.accum!!((1.0, nothing, 2.0), (3.0, 4.0, nothing), (1.0, nothing, nothing)) == (5.0, 4.0, 2.0)
   end
 
   @testset "mapreduce over pairs of views (#1487)" begin
