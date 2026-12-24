@@ -94,11 +94,13 @@ _, sback = Zygote._pullback(Context(), straight, 0.5, 2.0)
 @test Zygote.Pullback{typeof(sback).parameters[1], Any}(sback.t)(1.0) == sback(1.0)
 @test gradient(x -> gradient(straight, x, 2.0)[1], 0.5)[1] ≈ -sin(0.5) * cos(2.0)
 
-# #1817: large records are kept on the heap, unless they are bits
+# #1817: large records are kept on the heap, unless they are pointer-free
 @testset "boxed records" begin
   record(back) = fieldtype(typeof(back), :t)
   @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, (ntuple(float, 64), [1.0]))) <: Zygote.Boxed
   @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, ntuple(float, 64))) == NTuple{64,Float64}
+  slots = (ntuple(float, 64), Zygote.Slot{Union{Nothing,Float64}}(1.0))
+  @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, slots)) === typeof(slots)
 
   power5(v) = v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2]
   power5(v, double) = (double && (v = 2v); v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2])
@@ -351,6 +353,12 @@ module Qualified
 double(x) = 2x
 const w = [1.0, 2.0]
 v = [3.0, 4.0]
+const scale = 2.0
+struct Reading
+  x::Float64
+end
+Base.getproperty(r::Reading, s::Symbol, order::Symbol) = 2getfield(r, s, order)
+Base.getproperty(r::Reading, s::String) = getfield(r, Symbol(s))
 module Nested
 triple(x) = 3x
 end
@@ -364,9 +372,32 @@ end
   @test @inferred(gradient(x -> sum(Qualified.w .* Qualified.double.(x)), x)) == (2 * Qualified.w,)
   @test gradient(x -> sum(Qualified.v .* x), x) == (Qualified.v,)
   @test @inferred(gradient(t -> Base.getindex(t, 1), (1.0, 2f0))) == ((1.0, nothing),)
+  @test gradient(z -> Base.getfield(z, 1), 1.0 + 2.0im) == (1.0 + 0.0im,)
+  ordered(x) = Base.getproperty(Qualified.Reading(x), :x, :not_atomic)
+  @test withgradient(ordered, 2.0) == (val=4.0, grad=(2.0,))
+  @test gradient(x -> Base.getproperty(Qualified.Reading(x), "x"), 2.0) == (1.0,)
 
   gs = gradient(() -> sum(Qualified.w .* x) + sum(Qualified.v .* x), Params([Qualified.w, Qualified.v]))
   @test gs[Qualified.w] == gs[Qualified.v] == x
+
+  # A saved stream must survive a later redirection of Base.stdout.
+  ir = Zygote.IRTools.IR()
+  saved = push!(ir, Zygote.xcall(Base, :getproperty, Base, QuoteNode(:stdout)))
+  use = push!(ir, Zygote.xcall(Base, :identity, saved))
+  Zygote.resolve_globals!(ir, Base.get_world_counter(), GlobalRef[])
+  @test ir[use].expr.args[2] == saved
+
+  if isdefined(Base, :lookup_binding_partition)
+    scaled(x) = Qualified.scale * x
+    @test gradient(scaled, 2.0) == (2.0,)
+    @eval Qualified const scale = 3.0
+    @test Base.invokelatest(withgradient, scaled, 2.0) == (val=6.0, grad=(3.0,))
+
+    late(x) = Qualified.Nested.cube(x)
+    @test_throws UndefVarError gradient(late, 2.0)
+    @eval Qualified.Nested cube(x) = x^3
+    @test Base.invokelatest(withgradient, late, 2.0) == (val=8.0, grad=(12.0,))
+  end
 end
 
 @testset "`getproperty` generator is not compiled per field name" begin

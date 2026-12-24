@@ -33,8 +33,8 @@ unbox(b::Boxed{T}) where T = b.x::T
 
 const MAX_INLINE_RECORD = 256 # bytes
 
-# Mapping over a GPU array stores the records in its memory, so they have to remain bits.
-isboxed(T) = !isbitstype(T) && sizeof(T) > MAX_INLINE_RECORD
+# GPU arrays can store pointer-free records, including slots with inline union fields.
+isboxed(T) = !Base.datatype_pointerfree(T) && sizeof(T) > MAX_INLINE_RECORD
 
 typenodes(T::DataType) = 1 + sum(typenodes, T.parameters; init = 0)
 typenodes(T::Union) = typenodes(T.a) + typenodes(T.b)

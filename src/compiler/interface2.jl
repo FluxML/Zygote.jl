@@ -5,7 +5,7 @@ ignore_sig(T) = all(T -> T <: Type, T.parameters)
 constant_call(ctx, f, args) = ctx <: Context{false} && Base.issingletontype(f) &&
                               !isempty(args) && all(T -> T <: Type, args)
 
-function edge!(m::IRTools.Meta, edge::Core.MethodInstance)
+function edge!(m::IRTools.Meta, edge)
   m.code.edges === nothing && (m.code.edges = Any[])
   if m.code.edges isa Core.SimpleVector
     m.code.edges = Core.svec(m.code.edges..., edge)
@@ -13,6 +13,18 @@ function edge!(m::IRTools.Meta, edge::Core.MethodInstance)
     push!(m.code.edges, edge)
   end
   return
+end
+
+# Qualified names are absent from the original method's global references. Both passes
+# depend on them, since a binding change can also change the pullback record layout.
+function codeinfo(meta, ir, bindings)
+  ci = update!(meta.code, ir)
+  @static if isdefined(Base, :lookup_binding_partition)
+    for ref in bindings
+      edge!(meta, convert(Core.Binding, ref))
+    end
+  end
+  return ci
 end
 
 # The generators and what they call are not specialized on the signature they generate code for, or
@@ -57,21 +69,21 @@ function _generate_pullback(@nospecialize(ctx), world, @nospecialize(f), @nospec
     return :(throw($(CompileError(T,e))))
   end
   g === nothing && return :(f(args...), Pullback{$T}((f,)))
-  meta, forw = g
+  meta, forw, bindings = g
   typed_branches(forw) && typed_record!(forw, T)
-  ci = forward_codeinfo(meta, forw)
+  ci = forward_codeinfo(meta, forw, bindings)
   # be ready to swap to using chainrule if one is declared;
   # after `update!`, which overwrites `ci.edges`
   foreach(e -> edge!(meta, e), cr_edges)
   return ci
 end
 
-function forward_codeinfo(meta, forw)
+function forward_codeinfo(meta, forw, bindings)
   argnames!(meta, Symbol("#self#"), :ctx, :f, :args)
   forw = varargs!(meta, forw, 3)
   # IRTools.verify(forw)
   forw = slots!(pis!(inlineable!(forw)))
-  return update!(meta.code, forw)
+  return codeinfo(meta, forw, bindings)
 end
 
 function _generate_pullback_record(world, @nospecialize(f), @nospecialize(args...))
@@ -105,11 +117,11 @@ function _generate_callable_pullback(@nospecialize(j), world, @nospecialize(Δ))
     # matching how the sibling `_generate_pullback` refers to its stub's `f`/`args`.
     return :(error("Non-differentiable function $(repr(methodinstance.t[1]))"))
   end
-  meta, back = g
+  meta, back, bindings = g
   argnames!(meta, Symbol("#self#"), :Δ)
   # IRTools.verify(back)
   back = slots!(inlineable!(back))
-  return update!(meta.code, back)
+  return codeinfo(meta, back, bindings)
 end
 
 # on Julia 1.10, generated functions need to keep track of the world age

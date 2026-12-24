@@ -176,7 +176,7 @@ varargs(m::Method, n) = m.isva ? n - m.nargs + 1 : nothing
 # pass, for each context and cotangent type), and inference runs each of them again for every
 # constant it propagates, so the results are kept until the world age moves.
 # `IdDict`s, since a `Dict` would be recompiled for the type of every signature used as key
-const decompositions = IdDict{Any,Tuple{IR,IR}}()
+const decompositions = IdDict{Any,Tuple{IR,IR,Vector{GlobalRef}}}()
 const generated_code = IdDict{Any,Any}()
 const decompositions_world = Ref(UInt(0))
 const decompositions_lock = ReentrantLock()
@@ -210,9 +210,9 @@ end
 cached_decomposition(T, world) = cached(decompositions, T, world)
 
 # drop the metadata, which holds the `CodeInfo` that the generators go on to rewrite
-cache_decomposition!(T, world, forw, back) =
+cache_decomposition!(T, world, forw, back, bindings) =
   cache!(decompositions, T, world, (IR(forw.defs, forw.blocks, forw.lines, nothing),
-                                    IR(back.defs, back.blocks, back.lines, nothing)))
+                                    IR(back.defs, back.blocks, back.lines, nothing), bindings))
 
 # The code generated for a call of signature `T`. It is copied, since inference rewrites it.
 function cached_code(T, world)
@@ -234,11 +234,12 @@ function _generate_pullback_via_decomposition(T, world, side::Symbol)
   entry = cached_decomposition(T, world)
   if entry === nothing
     va = varargs(m.method, length(T.parameters))
-    forw, back = stacks!(Adjoint(IR(m); varargs = va, normalise = false, world), T)
-    cache_decomposition!(T, world, forw, back)
-    entry = (forw, back)
+    bindings = GlobalRef[]
+    forw, back = stacks!(Adjoint(IR(m); varargs = va, normalise = false, world, bindings), T)
+    cache_decomposition!(T, world, forw, back, bindings)
+    entry = (forw, back, bindings)
   end
-  return m, copy_ir(side === :forward ? entry[1] : entry[2], m)
+  return m, copy_ir(side === :forward ? entry[1] : entry[2], m), entry[3]
 end
 
 function stacklines(T::Type)
