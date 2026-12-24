@@ -3,7 +3,6 @@ using ParallelTestRunner
 using CUDA
 
 run_cuda = !haskey(ENV, "GITHUB_ACTION") && CUDA.has_cuda()
-run_cuda || @warn "CUDA not found - Skipping CUDA Tests"
 
 # Auto-discover all `.jl` files in `test/` (except `runtests.jl`).
 testsuite = find_tests(@__DIR__)
