@@ -499,7 +499,7 @@ function _pullback(cx::AContext, ::typeof(literal_indexed_iterate), xs::Tuple, :
 end
 
 function _pullback(cx::AContext, ::typeof(literal_indexed_iterate), p::Pair, ::Val{i}, st...) where i
-  y, b = _pullback(cx, literal_getfield, p, Val(fieldname(Pair, i)))
+  y, b = _pullback(cx, literal_getfield, p, Val(fieldname(typeof(p), i)))
   function back(ȳ)
     dxs = ȳ === nothing ? nothing : b(ȳ[1])
     return dxs === nothing ? nothing : (nothing, dxs[2], nothing, map(_ -> nothing, st)...)
