@@ -723,18 +723,20 @@ end
 end
 
 @inline function _broadcast_forward_args(f, args::Vararg{Any,N}) where N
-  if _recompute_duals(args) && !any(a -> eltype(a) <: Complex, args)
+  complex_input = any(a -> eltype(a) <: Complex, args)
+  nested = isderiving()
+  if _recompute_duals(args) && (!complex_input || nested)
     T = Broadcast.combine_eltypes(dual_function(f), args)
-    isconcretetype(T) && T <: Dual{BroadcastTag} && return _broadcast_forward_recompute(f, args...)
+    if isconcretetype(T)
+      !complex_input && T <: Dual{BroadcastTag} && return _broadcast_forward_recompute(f, args...)
+      nested && T <: Union{Dual{BroadcastTag}, Complex{<:Dual{BroadcastTag}}} &&
+        return _broadcast_forward_recompute_complex(f, args...)
+    end
   end
   out = dual_function(f).(args...)
   T = eltype(out)
   if T <: Union{Dual{BroadcastTag}, Complex{<:Dual{BroadcastTag}}}
-    if any(a -> eltype(a) <: Complex, args)
-      return _broadcast_forward_complex(T, out, args...)
-    else
-      return _broadcast_forward(T, out, args...)
-    end
+    return complex_input ? _broadcast_forward_complex(T, out, args...) : _broadcast_forward(T, out, args...)
   elseif _has_dual(T)
     # The output element is a `Tuple` (possibly nested) of `Dual`s, as produced by
     # e.g. `broadcast(tuple, x, y)`. Strip the `Dual`s from the returned value and
@@ -816,8 +818,12 @@ end
 _lane_partials(df, ȳ, args, ::Nothing) = nothing
 function _lane_partials(df, ȳ, args, ::Val{Lnd}) where {Lnd}
   L, nd = Lnd
-  k = reshape(Base.OneTo(length(L)), ntuple(_ -> 1, Val(nd))..., length(L))
-  lane(k, y1, xs...) = (o = df(xs...); y1 * _select(map(i -> partials(o, i), L), k))
+  # Cartesian indices stay discrete when the pullback is itself differentiated (#1827).
+  k = CartesianIndices((ntuple(_ -> 1, Val(nd))..., length(L)))
+  function lane(k, y1, xs...)
+    o = df(xs...)
+    return y1 * _select(map(i -> partials(o, i), L), k[nd + 1])
+  end
   return _deferred_cotangent(() -> broadcast(lane, k, ȳ, args...), false)
 end
 
@@ -831,6 +837,26 @@ function _arg_partials(ps, ::Val{Lnd}, df, ȳ, args, i) where {Lnd}
   j = findfirst(==(i), L)
   j === nothing && return _arg_partials(nothing, nothing, df, ȳ, args, i)
   return selectdim(unthunk(ps), nd + 1, j)
+end
+
+# Keep the broadcast's Duals inside the scalar function so that nested AD can
+# differentiate the whole partial computation in one broadcast (#1827).
+@inline function _broadcast_forward_recompute_complex(f, args::Vararg{Any,N}) where {N}
+  y = broadcast(f, args...)
+  df = dual_function(f)
+  function bc_fwd_back(ȳ)
+    dargs = map(args, ntuple(identity, Val(N))) do x, i
+      complex_input = Val(eltype(x) <: Complex)
+      function scalar_partial(ȳ1, xs...)
+        o = df(xs...)
+        re = _dual_partial(ȳ1, o, i)
+        return complex_input isa Val{true} ? Complex(re, _dual_partial(ȳ1, o, N + i)) : re
+      end
+      lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast(scalar_partial, ȳ, args...)))
+    end
+    return (nothing, nothing, dargs...)
+  end
+  return y, bc_fwd_back
 end
 
 # This handles complex input and real output. We use the gradient definition from ChainRules here
