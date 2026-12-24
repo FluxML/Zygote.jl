@@ -5,12 +5,13 @@ using Zygote: Grads
 @test_deprecated ignore(1)
 @test_deprecated Zygote.@ignore x=1
 
-@test gradient(x -> Zygote.ignore(() -> x*x), 1) == (nothing,)
-@test gradient(x -> Zygote.@ignore(x*x), 1) == (nothing,)
-@test gradient(1) do x
+@test (@test_deprecated gradient(x -> Zygote.ignore(() -> x*x), 1)) == (nothing,)
+@test (@test_deprecated gradient(x -> Zygote.@ignore(x*x), 1)) == (nothing,)
+dx = @test_deprecated gradient(1) do x
   y = Zygote.@ignore x
   x * y
-end == (1,)
+end
+@test dx == (1,)
 
 # ---------------------------------------------------------------------------
 # Implicit parameters (the `Params`/`Grads` interface) are deprecated.
@@ -141,8 +142,8 @@ end
     w, b = rand(2), rand(2)
     x1, x2 = rand(2), rand(2)
 
-    gs1 = gradient(() -> sum(w .* x1), Params([w]))
-    gs2 = gradient(() -> sum(w .* x2), Params([w]))
+    gs1 = @test_deprecated gradient(() -> sum(w .* x1), Params([w]))
+    gs2 = @test_deprecated gradient(() -> sum(w .* x2), Params([w]))
 
     @test .- gs1 isa Grads
     @test gs1 .- gs2 isa Grads
@@ -158,8 +159,8 @@ end
     gs1 .+= gs2
     @test gs12[w] ≈ gs1[w]
 
-    gs3 = gradient(() -> sum(w .* x1), Params([w, b])) # grad nothing with respect to b
-    gs4 = gradient(() -> sum(w .* x2 .+ b), Params([w, b]))
+    gs3 = @test_deprecated gradient(() -> sum(w .* x1), Params([w, b])) # grad nothing with respect to b
+    gs4 = @test_deprecated gradient(() -> sum(w .* x2 .+ b), Params([w, b]))
 
     @test .- gs3 isa Grads
     @test gs3 .- gs4 isa Grads
@@ -182,7 +183,7 @@ end
     w, b = rand(2), rand(2)
     x1, x2 = rand(2), rand(2)
 
-    _, back = pullback(() -> sum(w .* x1), Params([w]))
+    _, back = @test_deprecated pullback(() -> sum(w .* x1), Params([w]))
 
     g1 = back(1)
     g1_w = g1[w]
@@ -205,8 +206,8 @@ end
     x1 = rand(2)
     x2 = rand(2)
 
-    gs1 = gradient(() -> sum(w .* x1), Params([w]))
-    gs2 = gradient(() -> sum(w .* x2), Params([w]))
+    gs1 = @test_deprecated gradient(() -> sum(w .* x1), Params([w]))
+    gs2 = @test_deprecated gradient(() -> sum(w .* x2), Params([w]))
 
     @test map(x -> zeros(2), gs1) isa Grads
 
@@ -220,7 +221,7 @@ end
   @testset "dictionary interface" begin
     w, b, x = rand(2), rand(2), rand(2)
     ps = Params([w, b])
-    gs = gradient(() -> sum(tanh.(w .* x .+ b)), ps)
+    gs = @test_deprecated gradient(() -> sum(tanh.(w .* x .+ b)), ps)
 
     @test issetequal(keys(gs), ps)
     @test length(values(gs)) == 2
@@ -233,15 +234,15 @@ end
   @testset "merge" begin
     w1, b1, x1 = rand(2), rand(2), rand(2)
     ps1 = Params([w1, b1])
-    gs1 = gradient(() -> sum(tanh.(w1 .* x1 .+ b1)), ps1)
+    gs1 = @test_deprecated gradient(() -> sum(tanh.(w1 .* x1 .+ b1)), ps1)
 
     w2, b2, x2 = rand(2), rand(2), rand(2)
     ps2 = Params([w2, b2])
-    gs2 = gradient(() -> sum(tanh.(w2 .* x2 .+ b2)), ps2)
+    gs2 = @test_deprecated gradient(() -> sum(tanh.(w2 .* x2 .+ b2)), ps2)
 
     w3, b3, x3 = rand(2), rand(2), rand(2)
     ps3 = Params([w3, b3])
-    gs3 = gradient(() -> sum(tanh.(w3 .* x3 .+ b3)), ps3)
+    gs3 = @test_deprecated gradient(() -> sum(tanh.(w3 .* x3 .+ b3)), ps3)
 
     # merging with a single other Grads object
     keys1 = keys(gs1)
@@ -261,7 +262,7 @@ end
   @testset "iteration" begin
     w, b, x = rand(2), rand(2), rand(2)
     ps = Params([w, b])
-    gs = gradient(() -> sum(tanh.(w .* x .+ b)), ps)
+    gs = @test_deprecated gradient(() -> sum(tanh.(w .* x .+ b)), ps)
 
     # value-based iteration
     foreach(x -> clamp!(x, -1e-5, 1e-5), gs)
@@ -281,7 +282,7 @@ end
     ps = Zygote.Params([d.W, d.b])
     r = ones(Float32, 3,3)
 
-    gs = gradient(ps) do
+    gs = @test_deprecated gradient(ps) do
       p, pb = pullback(ps) do
         sum(d(r))
       end
@@ -292,7 +293,7 @@ end
     @test gs[d.W] ≈ fill(81f0, (3,3))
 
     # Test L2
-    l2g = gradient(ps) do
+    l2g = @test_deprecated gradient(ps) do
       sum(sum(x .^ 2) for x in ps)
     end
     @test l2g[d.W] ≈ fill(2.f0, size(d.W))
@@ -300,7 +301,7 @@ end
 
     # Can be safely removed - creating Params within
     # gradient calls may break between releases.
-    sgs = gradient(ps) do
+    sgs = @test_deprecated gradient(ps) do
       sum(sum(x) for x in Zygote.Params([d.W, d.b]))
     end
     @test sgs[d.W] ≈ fill(1.f0, size(d.W))
@@ -311,11 +312,11 @@ end
 @testset "jacobian(loss, ::Params)" begin
   xs = [1 2; 3 4]
   ys = [5,7,9];
-  Jxy = jacobian(() -> ys[1:2] .+ sum(xs.^2), Params([xs, ys]))
+  Jxy = @test_deprecated jacobian(() -> ys[1:2] .+ sum(xs.^2), Params([xs, ys]))
   @test Jxy[ys] ≈ [1 0 0; 0 1 0]
   @test Jxy[xs] ≈ [2 6 4 8; 2 6 4 8]
 
-  z, grad = withjacobian(() -> ys[1:2] .+ sum(xs.^2), Params([xs, ys]))
+  z, grad = @test_deprecated withjacobian(() -> ys[1:2] .+ sum(xs.^2), Params([xs, ys]))
   @test z == [35, 37]
   @test grad[ys] ≈ [1 0 0; 0 1 0]
 end
@@ -323,11 +324,11 @@ end
 @testset "Dict getindex with implicit params" begin
   d = Dict{String, Vector{Float64}}("key"=>ones(4))
   fn() = d["key"][2]
-  result1 = gradient(fn, Params([d["key"]]))[d["key"]]
+  result1 = @test_deprecated gradient(fn, Params([d["key"]]))[d["key"]]
 
   x = d["key"]
   fn2() = x[2]
-  result2 = gradient(fn2, Params([x]))[x]
+  result2 = @test_deprecated gradient(fn2, Params([x]))[x]
 
   @test result1 == result2
 end
@@ -341,25 +342,25 @@ end
   W = [1 0; 0 1]
   x = [1, 2]
 
-  y, back = pullback(() -> W * x, Params([W]))
+  y, back = @test_deprecated pullback(() -> W * x, Params([W]))
   @test y == [1, 2]
   @test back([1, 1])[W] == [1 2; 1 2]
 
   layer = Layer(W)
 
-  y, back = pullback(() -> layer(x), Params([W]))
+  y, back = @test_deprecated pullback(() -> layer(x), Params([W]))
   @test y == [1, 2]
   @test back([1, 1])[W] == [1 2; 1 2]
 
-  @test gradient(() -> sum(W * x), Params([W]))[W] == [1 2; 1 2]
-  y, gr = withgradient(() -> sum(W * x), Params([W]))
+  @test (@test_deprecated gradient(() -> sum(W * x), Params([W])))[W] == [1 2; 1 2]
+  y, gr = @test_deprecated withgradient(() -> sum(W * x), Params([W]))
   @test y == 3
   @test gr[W] == [1 2; 1 2]
 
   let
     p = [1]
     θ = Zygote.Params([p])
-    θ̄ = gradient(θ) do
+    θ̄ = @test_deprecated gradient(θ) do
       p′ = (p,)[1]
       p′[1]
     end
@@ -370,7 +371,7 @@ end
 @testset "#300" begin
   t = (rand(2, 2), rand(2, 2))
   ps = Params(t)
-  gs = gradient(()->sum(t[1]), ps)
+  gs = @test_deprecated gradient(()->sum(t[1]), ps)
   @test gs[t[1]] == ones(2, 2)
 end
 
@@ -381,22 +382,23 @@ end
   y1 = [3.0]
   y2 = (MutAccum(y1),)
   y3 = (ImmAccum(y1),)
-  @test gradient(() -> sum(y2[1].x)^2, Params([y1]))[y1] == [6.0]
-  @test gradient(() -> sum(y3[1].x)^2, Params([y1]))[y1] == [6.0]
+  @test (@test_deprecated gradient(() -> sum(y2[1].x)^2, Params([y1])))[y1] == [6.0]
+  @test (@test_deprecated gradient(() -> sum(y3[1].x)^2, Params([y1])))[y1] == [6.0]
 
-  @test gradient(() -> sum(y2[1].x .+ y2[1].x)^3, Params([y1]))[y1] == [216.0]
-  @test gradient(() -> sum(y3[1].x .+ y3[1].x)^3, Params([y1]))[y1] == [216.0]
+  @test (@test_deprecated gradient(() -> sum(y2[1].x .+ y2[1].x)^3, Params([y1])))[y1] == [216.0]
+  @test (@test_deprecated gradient(() -> sum(y3[1].x .+ y3[1].x)^3, Params([y1])))[y1] == [216.0]
 
   i1 = 1
-  @test gradient(() -> sum(y2[i1].x .+ y2[1].x)^3, Params([y1]))[y1] == [216.0]
-  @test gradient(() -> sum(y3[i1].x .+ y3[1].x)^3, Params([y1]))[y1] == [216.0]
+  @test (@test_deprecated gradient(() -> sum(y2[i1].x .+ y2[1].x)^3, Params([y1])))[y1] == [216.0]
+  @test (@test_deprecated gradient(() -> sum(y3[i1].x .+ y3[1].x)^3, Params([y1])))[y1] == [216.0]
 end
 
 @testset "implicit params: broadcasted($op, Array, Bool)" for op in (+,-,*)
   @testset "with $bool and sizes $s" for s in ((4,), (2,3)), bool in (true,false)
     r = rand(Int8, s) .+ 0.0
     z = fill(bool, s) .+ 0.0
-    gfun(args...) = gradient(() -> sum(op.(args...)), Params(filter(a->a isa Array, collect(args))))
+    gfun(args...) = @test_deprecated gradient(
+      () -> sum(op.(args...)), Params(filter(a->a isa Array, collect(args))))
 
     g = gfun(r, z)
     gres = gfun(r, bool)
@@ -430,16 +432,16 @@ end
   d_arr = Dict(:a => [3], :b => [4], "c" => [5])
   ps = d_arr |> values |> collect |> Params
 
-  grads = gradient(() -> sumkv(d_arr), ps)
+  grads = @test_deprecated gradient(() -> sumkv(d_arr), ps)
   @test (grads[d_arr[:a]], grads[d_arr[:b]], grads[d_arr["c"]]) == ([1], [2], [1])
 
-  grads = gradient(() -> sumvals(d_arr), ps)
+  grads = @test_deprecated gradient(() -> sumvals(d_arr), ps)
   @test (grads[d_arr[:a]], grads[d_arr[:b]], grads[d_arr["c"]]) == ([1], [1], [1])
 end
 
 @testset "implicit params: Grads holds unthunked gradients (#1721)" begin
   W = rand(2, 2); x = rand(2)
-  gs = gradient(() -> sum(W * x), Params([W]))
+  gs = @test_deprecated gradient(() -> sum(W * x), Params([W]))
   k, v = first(pairs(gs))
   @test v isa AbstractArray
   @test v === gs[W]

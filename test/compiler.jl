@@ -614,7 +614,8 @@ end
       @test gradient(branchy_decomposition, 2.0, 3) == (12.0, nothing)
       @test gradient(branchy_decomposition, -2.0, 3) == (-12.0, nothing)
       w = [2.0]
-      @test gradient(() -> branchy_decomposition(w[1], 3), Params([w]))[w] == [12.0]
+      gs = @test_deprecated gradient(() -> branchy_decomposition(w[1], 3), Params([w]))
+      @test gs[w] == [12.0]
     end
   end
 end

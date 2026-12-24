@@ -132,8 +132,8 @@ using ForwardDiff
   x = [0.1]
   y = rand(5)
   @test ForwardDiff.gradient(y->gradf1218(x,y), y) == ones(5)
-  # this returns (nothing,) -- now prints a warning
-  @test_broken Zygote.gradient(y->gradf1218(x,y), y) == ones(5)
+  gs = @test_logs (:warn, r"cannot track gradients") Zygote.gradient(y->gradf1218(x,y), y)
+  @test_broken gs == ones(5)
 end
 
 using FiniteDifferences: central_fdm, grad, to_vec
@@ -202,7 +202,9 @@ using Zygote: jvp, vjp
   Random.seed!(1)
   @test gradient(a -> sum(abs2, vjp(z -> a .* drop(z), z, d)), a)[1] ≈ 2a * sum(abs2, mask .* d)
 
-  @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
+  @test_deprecated begin
+    @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
+  end
 end
 
 @testset "ForwardDiff Jacobian and Hessian closure cotangents" begin

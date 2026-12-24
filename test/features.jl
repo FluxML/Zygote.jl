@@ -1,5 +1,6 @@
 using Zygote, Test, LinearAlgebra
 import Random
+using ChainRulesCore: @non_differentiable
 using Zygote: Params, gradient, forwarddiff
 using FillArrays: Fill
 using Zygote.IRTools: IR, argument!, xcall, return!
@@ -716,10 +717,8 @@ end
 
   i = 1
   x = Any[nothing,nothing]
-  # Define `g` before `@nograd`: given the whole definition, the macro puts it inside the
-  # signature of a `_pullback` method, where it doesn't define `g` on Julia 1.15 (#1809).
   g(x,i,sensealg) = x[i] = sensealg
-  Zygote.@nograd g
+  @non_differentiable g(::Any, ::Any, ::Any)
   function f(;sensealg=nothing)
     g(x,i,sensealg)
     return rand(100)
@@ -1032,7 +1031,7 @@ end
   X = [1.0 2 3; 4 5 6]
   @test gradient(X -> (s = 0.0; for j in axes(X, 2); s += sum(X[:, j]) * X[1, j]; end; s), X)[1] == [6 9 12; 1 2 3]
   W = rand(5)
-  gs = gradient(() -> loopsum(W) + sum(W), Params([W]))
+  gs = @test_deprecated gradient(() -> loopsum(W) + sum(W), Params([W]))
   @test gs[W] ≈ 2W .+ 1
   @test Zygote.hessian(loopsum, x) ≈ 2I
 end
@@ -1214,8 +1213,8 @@ end
   @test gradient(x -> sum(gradient(x -> sum(@. tanh(x) * x), x)[1]), x)[1] ≈
         gradient(x -> sum(gradient(x -> (t = tanh.(x); sum(t .* x)), x)[1]), x)[1]
   W, v = randn(3, 3), randn(3)
-  gs = gradient(() -> sum(@. tanh(W * 2 + v)), Params([W, v]))
-  gr = gradient(() -> (t = W .* 2; t = t .+ v; sum(tanh.(t))), Params([W, v]))
+  gs = @test_deprecated gradient(() -> sum(@. tanh(W * 2 + v)), Params([W, v]))
+  gr = @test_deprecated gradient(() -> (t = W .* 2; t = t .+ v; sum(tanh.(t))), Params([W, v]))
   @test gs[W] ≈ gr[W]
   @test gs[v] ≈ gr[v]
 end

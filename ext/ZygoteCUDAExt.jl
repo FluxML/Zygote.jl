@@ -1,7 +1,11 @@
 module ZygoteCUDAExt
 
 using CUDA: CUDA, CuArray
-using CUDA.CUSPARSE: CuSparseMatrixCSC
+@static if isdefined(CUDA, :cuSPARSE)
+    using CUDA.cuSPARSE: CuSparseMatrixCSC
+else
+    using CUDA.CUSPARSE: CuSparseMatrixCSC
+end
 using ChainRulesCore: ChainRulesCore, ProjectTo, project_type
 import Random, Zygote
 

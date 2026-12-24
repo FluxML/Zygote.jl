@@ -1,7 +1,11 @@
 using LinearAlgebra
 using SparseArrays
 using CUDA
-using CUDA.CUSPARSE: CuSparseMatrixCSC
+@static if isdefined(CUDA, :cuSPARSE)
+  using CUDA.cuSPARSE: CuSparseMatrixCSC
+else
+  using CUDA.CUSPARSE: CuSparseMatrixCSC
+end
 using FillArrays: Fill
 using ChainRulesCore: ChainRulesCore, ProjectTo, NoTangent, unthunk
 using Zygote: Grads
@@ -380,7 +384,7 @@ end
   @test j1 ≈ cu(res1)
 
   res2 = jacobian(x -> x ./ sum(x), collect(1:3f0))[1]
-  j2 = jacobian(() -> v1 ./ sum(v1), Params([v1]))
+  j2 = @test_deprecated jacobian(() -> v1 ./ sum(v1), Params([v1]))
   @test j2[v1] isa CuArray
   @test j2[v1] ≈ cu(res2)
 end
@@ -409,8 +413,8 @@ end
   w, b = rand(2) |> cu, rand(2) |> cu
   x1, x2 = rand(2) |> cu, rand(2) |> cu
 
-  gs1 = gradient(() -> sum(w .* x1), Params([w]))
-  gs2 = gradient(() -> sum(w .* x2), Params([w]))
+  gs1 = @test_deprecated gradient(() -> sum(w .* x1), Params([w]))
+  gs2 = @test_deprecated gradient(() -> sum(w .* x2), Params([w]))
 
   @test .- gs1 isa Grads
   @test gs1 .- gs2 isa Grads
@@ -426,8 +430,8 @@ end
   gs1 .+= gs2
   @test gs12[w] ≈ gs1[w]
 
-  gs3 = gradient(() -> sum(w .* x1), Params([w, b])) # grad nothing with respect to b
-  gs4 = gradient(() -> sum(w .* x2 .+ b), Params([w, b]))
+  gs3 = @test_deprecated gradient(() -> sum(w .* x1), Params([w, b])) # grad nothing with respect to b
+  gs4 = @test_deprecated gradient(() -> sum(w .* x2 .+ b), Params([w, b]))
 
   @test .- gs3 isa Grads
   @test gs3 .- gs4 isa Grads
