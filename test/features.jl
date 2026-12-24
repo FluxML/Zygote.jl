@@ -716,7 +716,10 @@ end
 
   i = 1
   x = Any[nothing,nothing]
-  Zygote.@nograd g(x,i,sensealg) = x[i] = sensealg
+  # Define `g` before `@nograd`: given the whole definition, the macro puts it inside the
+  # signature of a `_pullback` method, where it doesn't define `g` on Julia 1.15 (#1809).
+  g(x,i,sensealg) = x[i] = sensealg
+  Zygote.@nograd g
   function f(;sensealg=nothing)
     g(x,i,sensealg)
     return rand(100)
