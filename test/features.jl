@@ -1156,12 +1156,13 @@ end
   ŷ, t = [0.2, 0.6, 0.9], [0.0, 1.0, 1.0]
   dbce = log.(1 .- ŷ) .- log.(ŷ)
 
-  # not computed for data, also through broadcasts of it and when it is used twice
+  # Data cotangents stay deferred through repeated broadcasts (#1815).
   for (f, dt) in [((ŷ, t) -> sum(abs2.(ŷ .- t)), 2 .* (t .- ŷ)),
                   ((ŷ, t) -> sum(ŷ ./ (t .+ 1)), .-ŷ ./ (t .+ 1) .^ 2),
                   ((ŷ, t) -> sum(ŷ .* max.(t, 0.5)), ŷ .* (t .> 0.5)),
                   ((ŷ, t) -> sum(@. -t * log(ŷ) - (1 - t) * log(1 - ŷ)), dbce),
-                  ((ŷ, t) -> sum(@. -Zygote.xlogy(t, ŷ) - Zygote.xlogy(1 - t, 1 - ŷ)), dbce)]
+                  ((ŷ, t) -> sum(@. -Zygote.xlogy(t, ŷ) - Zygote.xlogy(1 - t, 1 - ŷ)), dbce),
+                  ((ŷ, t) -> sum(@. ŷ * t + sin(t) * cos(t)), ŷ .+ cos.(2 .* t))]
     dxs = Zygote._pullback(Zygote.Context(), f, ŷ, t)[2](1.0)
     @test pending(dxs[3])
     @test Zygote.unthunk(dxs[3]) ≈ dt
