@@ -400,6 +400,21 @@ end
   end
 end
 
+# Differentiating the check of the keyword names would compile again for each set of names
+@testset "keyword calls (#1821)" begin
+  kw(x; a = 1, b = 2) = a * b * x
+  @test gradient(x -> kw(x; a = 3), 1.0) == (6.0,)
+  @test gradient((x, a) -> kw(x; b = 4, a), 1.0, 3.0) == (12.0, 4.0)
+  @test_throws MethodError gradient(x -> kw(x; c = 3), 1.0)
+
+  m = only(filter(methods(Zygote._pullback)) do m
+    m.sig == Tuple{typeof(Zygote._pullback), Zygote.AContext, Any, Vararg{Any}}
+  end)
+  sigs = [Base.unwrap_unionall(mi.specTypes).parameters for mi in Base.specializations(m)]
+  @test any(p -> p[3] === typeof(Core.kwcall), sigs)
+  @test !any(p -> p[3] === typeof(Base.diff_names), sigs)
+end
+
 @testset "`getproperty` generator is not compiled per field name" begin
     Gaussian = _Gaussian(:specialization)
     @test gradient(g -> g.m * g.P, Gaussian(2.0, 3.0))[1] == (m = 3.0, P = 2.0)
