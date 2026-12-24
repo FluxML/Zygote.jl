@@ -730,7 +730,7 @@ end
   out = dual_function(f).(args...)
   T = eltype(out)
   if T <: Union{Dual{BroadcastTag}, Complex{<:Dual{BroadcastTag}}}
-    if any(eltype(a) <: Complex for a in args)
+    if any(a -> eltype(a) <: Complex, args)
       return _broadcast_forward_complex(T, out, args...)
     else
       return _broadcast_forward(T, out, args...)
@@ -746,13 +746,15 @@ end
   end
 end
 
+# The pullbacks below `map` over the arguments, as `args[i]` is only inferred if these are of one type (#1825).
+
 # Real input, `Tuple`-of-`Dual` output (e.g. `broadcast(tuple, x, y)`).
 @inline function _broadcast_forward_tuple(out, args::Vararg{Any, N}) where {N}
   valN = Val(N)
   y = broadcast(_strip_dual, out)
   function bc_fwd_back(ȳ)
-    dargs = ntuple(valN) do i
-      lazy_cotangent(args[i], ȳ, () -> unbroadcast(args[i], broadcast((ȳ1, o1) -> _dual_partial(ȳ1, o1, i), ȳ, out)))
+    dargs = map(args, ntuple(identity, valN)) do x, i
+      lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((ȳ1, o1) -> _dual_partial(ȳ1, o1, i), ȳ, out)))
     end
     (nothing, nothing, dargs...) # nothings for broadcasted & f
   end
@@ -764,8 +766,8 @@ end
   valN = Val(N)
   y = broadcast(x -> value(x), out)
   function bc_fwd_back(ȳ)
-    dargs = ntuple(valN) do i
-      lazy_cotangent(args[i], ȳ, () -> unbroadcast(args[i], broadcast((y1, o1) -> y1 * partials(o1,i), ȳ, out)))
+    dargs = map(args, ntuple(identity, valN)) do x, i
+      lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((y1, o1) -> y1 * partials(o1,i), ȳ, out)))
     end
     (nothing, nothing, dargs...) # nothings for broadcasted & f
   end
@@ -777,8 +779,8 @@ end
     valN = Val(N)
     y = broadcast(x -> Complex(value(real(x)), value(imag(x))), out)
     function bc_fwd_back(ȳ)
-      dargs = ntuple(valN) do i
-        lazy_cotangent(args[i], ȳ, () -> unbroadcast(args[i], broadcast((y1, o1) -> (real(y1)*partials(real(o1),i) + imag(y1)*partials(imag(o1), i)), ȳ, out)))
+      dargs = map(args, ntuple(identity, valN)) do x, i
+        lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((y1, o1) -> (real(y1)*partials(real(o1),i) + imag(y1)*partials(imag(o1), i)), ȳ, out)))
       end
       (nothing, nothing, dargs...) # nothings for broadcasted & f
     end
@@ -795,9 +797,9 @@ _dual_inert(x) = !(eltype(x) <: Real) || eltype(x) <: Bool
   lanes = _array_lanes(args, Val(ndims(y)))
   function bc_fwd_back(ȳ)
     ps = _lane_partials(df, ȳ, args, lanes)
-    dargs = ntuple(Val(N)) do i
-      _dual_inert(args[i]) && return nothing
-      lazy_cotangent(args[i], ȳ, () -> unbroadcast(args[i], _arg_partials(ps, lanes, df, ȳ, args, i)))
+    dargs = map(args, ntuple(identity, Val(N))) do x, i
+      _dual_inert(x) && return nothing
+      lazy_cotangent(x, ȳ, () -> unbroadcast(x, _arg_partials(ps, lanes, df, ȳ, args, i)))
     end
     (nothing, nothing, dargs...) # nothings for broadcasted & f
   end
@@ -837,8 +839,8 @@ end
     valN = Val(N)
     y = broadcast(x -> value(x), out)
     function bc_fwd_back(ȳ)
-      dargs = ntuple(valN) do i
-        lazy_cotangent(args[i], ȳ, () -> unbroadcast(args[i], broadcast((y1, o1) -> y1 * Complex(partials(o1, i), partials(o1, i+N)), ȳ, out)))
+      dargs = map(args, ntuple(identity, valN)) do x, i
+        lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((y1, o1) -> y1 * Complex(partials(o1, i), partials(o1, i+N)), ȳ, out)))
       end
       (nothing, nothing, dargs...) # nothings for broadcasted & f
     end
@@ -861,8 +863,8 @@ end
     valN = Val(N)
     y = broadcast(x -> Complex(value(real(x)), value(imag(x))), out)
     function bc_fwd_back(ȳ)
-      dargs = ntuple(valN) do i
-        lazy_cotangent(args[i], ȳ, () -> unbroadcast(args[i], broadcast((y1, o1) -> _adjoint_complex(N, y1, o1, i), ȳ, out)))
+      dargs = map(args, ntuple(identity, valN)) do x, i
+        lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((y1, o1) -> _adjoint_complex(N, y1, o1, i), ȳ, out)))
       end
       (nothing, nothing, dargs...) # nothings for broadcasted & f
     end
