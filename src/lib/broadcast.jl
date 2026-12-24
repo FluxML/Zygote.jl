@@ -340,7 +340,8 @@ _dual_safearg(x) = false
   # Avoid generic broadcasting in two easy cases:
   if T == Bool
     return (f.(args...), _ -> nothing)
-  elseif T <: Union{Real, Complex} && isconcretetype(T) && _dual_purefun(F) && all(_dual_safearg, args) && !isderiving()
+  elseif T <: Union{Real, Complex} && isconcretetype(T) && _dual_purefun(F) && all(_dual_safearg, args) && !isderiving() &&
+      _dual_valtype(Broadcast.combine_eltypes(dual_function(f), args)) == T
     y, back = broadcast_forward(f, args...)
     return y, broadcast_back(back, args...)
   end
@@ -446,9 +447,52 @@ end
 @inline function dual_function(f::F) where F
     function (args::Vararg{Any,N}) where N
       ds = dualize(args...)
-      return f(ds...)
+      return _dual_call(f, ds...)
     end
   end
+
+# `Dual`s are right for these, and their cotangents differ from the rules' in form: rounding has none,
+# which ends the backward pass there, not zeros.
+const DualConstants = Union{typeof.((floor, ceil, round, trunc, sign, zero, one))...}
+
+# `f` at the broadcast's `Dual`s, by its own scalar rule if it has one, which sees plain values:
+# a `Dual` can take another branch, as `iszero(Dual(0, 1))` is `false` (#1814).
+@inline function _dual_call(f::F, args::Vararg{Any,N}) where {F,N}
+  Base.issingletontype(F) && !(F <: DualConstants) || return f(args...)
+  rule = rrule(ZygoteRuleConfig(), f, map(_strip_dual, args)...)
+  return rule === nothing || !(first(rule) isa Number) ? f(args...) : _rule_dual(rule..., args)
+end
+
+@inline _rule_dual(y::Bool, back, args) = y
+@inline _rule_dual(y::Real, back, args) = _with_partials(y, _rule_partials(back(one(y)), args))
+@inline _rule_dual(y::Complex, back, args) =
+  Complex(_with_partials(real(y), _rule_partials(back(one(y)), args)),
+          _with_partials(imag(y), _rule_partials(back(im * one(y)), args)))
+
+@inline _with_partials(y, ::Nothing) = y
+@inline _with_partials(y, ps) = Dual{BroadcastTag}(y, Partials(map(p -> _partial_like(y, p), ps)))
+# A rule's stray `Float64` constant shouldn't promote the value.
+@inline _partial_like(y::T, p::AbstractFloat) where {T<:AbstractFloat} = convert(T, p)
+@inline _partial_like(y, p) = p
+
+# The partials of an output, given the cotangents `dxs` of the arguments for a unit one of it, or
+# `nothing` if these are all `AbstractZero`s.
+@inline _rule_partials(dxs, args) =
+  _sum_partials(map((dx, x) -> _chain_partials(_rule_tangent(dx), x), Base.tail(dxs), args)...)
+@inline _rule_tangent(dx) = unthunk(dx)
+@inline _rule_tangent(::ChainRulesCore.NotImplemented) = NaN
+@inline _chain_partials(dx, x) = nothing
+@inline _chain_partials(dx, x::Dual{BroadcastTag}) = _scale_partials(real, dx, partials(x))
+@inline _chain_partials(dx, x::Complex{<:Dual{BroadcastTag}}) =
+  _sum_partials(_scale_partials(real, dx, partials(real(x))), _scale_partials(imag, dx, partials(imag(x))))
+@inline _scale_partials(part, dx, ps) = map(p -> _pow_grad(part(dx), p), ps.values)
+@inline _scale_partials(part, ::AbstractZero, ps) = nothing
+
+@inline _sum_partials() = nothing
+@inline _sum_partials(a) = a
+@inline _sum_partials(::Nothing, b, cs...) = _sum_partials(b, cs...)
+@inline _sum_partials(a::Tuple, ::Nothing, cs...) = _sum_partials(a, cs...)
+@inline _sum_partials(a::Tuple, b::Tuple, cs...) = _sum_partials(map(+, a, b), cs...)
 
 # `abs` is non-differentiable at the origin. ForwardDiff/DiffRules pick the
 # subgradient `1` there for real inputs, and produce `NaN` for complex inputs
@@ -471,6 +515,12 @@ end
     return Dual{T}(a, (vr * s) * partials(dr) + (vi * s) * partials(di))
 end
 
+
+# The type of the values in a `T` of the broadcast's `Dual`s. That of `f`'s own values can differ, for an
+# integer with floating-point partials, or if `Dual`s make `f` type unstable.
+_dual_valtype(::Type{T}) where {T} = T
+_dual_valtype(::Type{Dual{BroadcastTag,V,N}}) where {V,N} = V
+_dual_valtype(::Type{Complex{Dual{BroadcastTag,V,N}}}) where {V,N} = Complex{V}
 
 # Does this (possibly nested) type contain one of the broadcast's `Dual`s anywhere?
 _has_dual(::Type{<:Dual{BroadcastTag}}) = true
