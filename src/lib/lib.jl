@@ -192,6 +192,8 @@ accum(x::AbstractThunk, y::Number) = defer(accum, x, y)
 # In-place accumulation (#365)
 
 const BufferArray = Union{Array{<:Number},AbstractGPUArray{<:Number}}
+# Of the entries of an array of e.g. arrays or structs, `nothing` where there is none yet
+const ElementArray = Array{>:Nothing}
 
 """
     AccumBuffer(data::Union{Array,AbstractGPUArray})
@@ -205,13 +207,20 @@ handing it to a pullback or returning it, so the buffer never escapes.
 
 It is mutable to be allocated once, instead of boxed anew at each step of a loop.
 """
-mutable struct AccumBuffer{A<:BufferArray}
+mutable struct AccumBuffer{A<:Union{BufferArray,ElementArray}}
   const data::A
 end
 
+const ElementBuffer = AccumBuffer{<:ElementArray}
+
+# Whether a type is, or a tuple of that type contains, an `S`
+_holds(S, T) = T <: S || (T <: Union{Tuple,NamedTuple} && any(F -> _holds(S, F), fieldtypes(T)))
+
 unbuffer(x) = x
 unbuffer(x::AccumBuffer) = x.data
+unbuffer(x::ElementBuffer) = _narrow(x.data)
 unbuffer(x::NamedTuple) = map(unbuffer, x)
+@generated unbuffer(x::Tuple) = _holds(AccumBuffer, x) ? :(map(unbuffer, x)) : :x
 
 """
     accum!!(x, y, zs...)
@@ -246,6 +255,15 @@ accum!!(::Nothing, y::AccumBuffer) = y
   args = (:x, :y, (:(zs[$i]) for i in 1:length(zs))...)
   terms(f) = [:($a.$f) for (a, t) in zip(args, types) if f in fieldnames(t) && fieldtype(t, f) !== Nothing]
   Expr(:tuple, [:($f=accum_field!!($(terms(f)...))) for f in fieldnames(x)]...)
+end
+
+@generated function accum!!(x::Tuple, y::Tuple, zs::Tuple...)
+  types = (x, y, zs...)
+  args = (:x, :y, (:(zs[$i]) for i in 1:length(zs))...)
+  any(T -> _holds(Union{AbstractArray,AbstractThunk,AccumBuffer}, T), types) || return :(accum($(args...)))
+  allequal(map(fieldcount, types)) || return :(accum($((:(unbuffer($a)) for a in args)...)))
+  terms(i) = [:($a[$i]) for (a, t) in zip(args, types) if fieldtype(t, i) !== Nothing]
+  Expr(:tuple, [:(accum_field!!($(terms(i)...))) for i in 1:fieldcount(x)]...)
 end
 
 accum_field!!(xs...) = accum!!(xs...)
@@ -306,6 +324,7 @@ _own(x::BufferArray) = AccumBuffer(copy(x))
 _own(x::ChainRules.OneElement) = _own_new(_dense(x))
 _own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
 _own(t::IndexSumThunk) = _own(t.f)
+_own(t::ElementThunk) = (dx = element_adjoint(t.f); dx === nothing ? nothing : AccumBuffer(dx))
 _own(s::IndexSum) = foldl(_add!!, Base.tail(s.terms); init=_own(first(s.terms)))
 _own_new(x) = x isa BufferArray ? AccumBuffer(x) : x
 _own_new(x::ChainRules.OneElement) = _own(x)
@@ -349,6 +368,13 @@ function _add!!(b::AccumBuffer{<:AbstractGPUArray{<:Number}}, y::AbstractArray)
     return _buffer(x, y)
   x .+= y
   return b
+end
+
+_add!!(b::ElementBuffer, ::Nothing) = b
+_add!!(b::ElementBuffer, y::ElementThunk) = addelement!!(b, element_cotangent(y.f), y.f.ind)
+function _add!!(b::ElementBuffer, y::AbstractArray)
+  axes(b.data) == axes(y) || return accum(unbuffer(b), y)
+  return foldl((b, i) -> addelement!!(b, y[i], i), eachindex(IndexLinear(), y); init=b)
 end
 
 # Nested AD differentiates the reverse pass, so must not see the mutation.
@@ -470,6 +496,15 @@ function _pullback(cx::AContext, ::typeof(literal_indexed_iterate), xs::Tuple, :
   back(::Nothing) = nothing
   back(ȳ) = (b(ȳ[1])..., nothing)
   (y, i+1), back
+end
+
+function _pullback(cx::AContext, ::typeof(literal_indexed_iterate), p::Pair, ::Val{i}, st...) where i
+  y, b = _pullback(cx, literal_getfield, p, Val(fieldname(typeof(p), i)))
+  function back(ȳ)
+    dxs = ȳ === nothing ? nothing : b(ȳ[1])
+    return dxs === nothing ? nothing : (nothing, dxs[2], nothing, map(_ -> nothing, st)...)
+  end
+  return (y, i+1), back
 end
 
 # Needed for iteration lowering

@@ -348,8 +348,6 @@ function reconstruct_if_dict(x̄, _keys)
   return d̄
 end
 
-@_adjoint_keepthunks iterate(r::UnitRange, i...) = iterate(r, i...), _ -> nothing
-
 # Iterators
 
 # Julia 1.15 adds a keyword `from` to `enumerate`, and a field to `Enumerate`, so the
