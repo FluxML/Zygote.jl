@@ -274,6 +274,7 @@ ignored_f(f) = f in (GlobalRef(Base, :not_int),
                      GlobalRef(Core, :_typeof_captured_variable),
                      GlobalRef(Core, :throw),
                      GlobalRef(Base, :kwerr),
+                     GlobalRef(Base, :diff_names),
                      GlobalRef(Core, :kwfunc),
                      GlobalRef(Core, :isdefined))
 
