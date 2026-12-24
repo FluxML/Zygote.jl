@@ -639,7 +639,7 @@ end
 # These run the same algorithm, keeping each step's pullback to call them in reverse order.
 
 _vec_or_tuple(xs::AbstractArray) = vec(xs)
-_vec_or_tuple(xs::Tuple) = xs
+_vec_or_tuple(xs::Union{Tuple,Iterators.Drop}) = xs
 
 _reshape_as(ys, xs::AbstractArray) = reshape(ys, axes(xs))
 _reshape_as(ys, ::Tuple) = ys
@@ -675,7 +675,10 @@ end
 _scan_project(xs, ::Nothing) = nothing
 _scan_project(xs, Δxs) = _project(xs, _reshape_as(Δxs, xs))
 
-# Without `init` the first entry is the initial value.
+# Without `init` the first entry is the initial value. Its type may differ from that of the results,
+# which `accumulate` of a vector doesn't allow for on Julia 1.10, unlike that of an iterator.
+_drop_first(xs::AbstractArray) = Iterators.drop(vec(xs), 1)
+_drop_first(xs::Tuple) = Base.tail(xs)
 _rest(xs::AbstractArray) = @view vec(xs)[begin+1:end]
 _rest(xs::Tuple) = Base.tail(xs)
 _prepend(x, ys::Tuple) = (x, ys...)
@@ -693,7 +696,7 @@ _scan_pullback(cx, f, args...) = ∇scan(cx, f, args...)
 
 function ∇scan(cx, ::typeof(foldl), op, xs)
   x1 = first(xs)
-  steps = _scan_pullbacks(cx, op, x1, _rest(xs))
+  steps = _scan_pullbacks(cx, op, x1, _drop_first(xs))
   function foldl_pullback(Δ)
     Δop, Δx1, Δxs = _scan_back(steps, unthunk_tangent(Δ), nothing)
     return (nothing, Δop, _scan_project(xs, _iter_cotangent(xs, _prepend(Δx1, Δxs, xs))))
@@ -703,7 +706,7 @@ function ∇scan(cx, ::typeof(foldl), op, xs)
 end
 
 function ∇scan(cx, ::typeof(accumulate), op, xs)
-  steps = _scan_pullbacks(cx, op, first(xs), _rest(xs))
+  steps = _scan_pullbacks(cx, op, first(xs), _drop_first(xs))
   function accumulate_pullback(Δ)
     Δys = unthunk_tangent(Δ)
     Δop, Δx1, Δxs = _scan_back(steps, nothing, _rest(Δys))
