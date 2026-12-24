@@ -88,7 +88,9 @@ end
     @test size.(ps, 1) == [2, 1]
     @test all(Params([[1,1]]) .== Params([[1,1]]))
 
-    @test_throws ArgumentError gradient(() -> sum(sum.(ps)), ps)
+    @test_deprecated begin
+      @test_throws ArgumentError gradient(() -> sum(sum.(ps)), ps)
+    end
   end
 
   @testset "indexing" begin
