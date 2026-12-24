@@ -1126,6 +1126,17 @@ end
   @inferred pb(MyFloat64[1., 1., 1.])
 end
 
+@testset "inferred gradients of broadcasts with several arguments" begin  # 1825
+  f(x, y) = x * y + 1
+  x, y, z, m = [1f0, 2f0], [3f0, 4f0], ComplexF32[1im, 2], [true, false]
+  @test @inferred(gradient((x, y) -> sum(f.(x, y)), x, y)) == (y, x)
+  @test @inferred(gradient((x, y) -> sum(f.(x, y)), x, 3f0)) == ([3, 3], 3)
+  @test @inferred(gradient((x, y) -> sum(muladd.(x, y, 0f0)), x, y)) == (y, x)
+  @test @inferred(gradient((x, z) -> sum(abs2, f.(x, z)), x, z)) == ([2, 20], [2 + 2im, 20])
+  # A `Bool` argument has no gradient, and shouldn't make the others' a `Union` with `Nothing`.
+  @test @inferred(gradient((m, x) -> sum(ifelse.(m, x, 0f0)), m, x)) == (nothing, [1, 0])
+end
+
 @testset "lazy cotangents of scalar broadcast operands" begin
   # https://github.com/FluxML/Zygote.jl/issues/1694
   x = [0.5, -2.0, 3.0]
