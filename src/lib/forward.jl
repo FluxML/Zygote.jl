@@ -254,6 +254,10 @@ function _fwdrev_map(g, mut, x, dx::Union{AbstractArray,Tuple,NamedTuple,RefValu
   end
   return grad_mut(mut.cx, x)
 end
+function _fwdrev_map(g, mut, x, dx::ByRef)
+  ref = mut isa FwdRevMutables && ismutable(x) ? get(mut.inner, x, nothing) : nothing
+  return _fwdrev_map(g, mut, x, ref isa RefValue ? accum(ref, dx) : dx[])
+end
 _fwdrev_map(g, mut, x, dx) = throw(ArgumentError("cannot extract ForwardDiff values or partials from $(typeof(dx))"))
 
 _fwdrev_children(g, mut, x, dx::NamedTuple{K}) where {K} =

@@ -1,4 +1,3 @@
-using Base: RefValue
 using Base: ismutabletype
 
 # Interfaces
@@ -403,7 +402,7 @@ _pullback(cx::AContext, ::typeof(accum!!), xs...) = _pullback(cx, accum, xs...)
 @_adjoint_keepthunks unbuffer(x) = unbuffer(x), Δ -> (Δ,)
 
 # Core functions
-@_adjoint_keepthunks deepcopy(x) = deepcopy(x), ȳ -> (ȳ,)
+@adjoint deepcopy(x) = deepcopy(x), ȳ -> (ȳ,)
 
 @_adjoint_keepthunks (::Type{V})(x...) where V<:Val = V(x...), _ -> nothing
 
@@ -795,25 +794,28 @@ end
   x, Jnew{T,typeof(g),true}(g)
 end
 
+# The cotangent of the new object, of which `g` is the `Ref` if it is mutable
+new_cotangent(::Nothing, Δ) = Δ
+function new_cotangent(g::RefValue, Δ)
+  Δ isa RefValue || accum(g, Δ)
+  x̄ = g[]
+  g[] = nt_nothing(x̄)
+  return x̄
+end
+
 # TODO captured mutables + multiple calls to `back`
-@generated function (back::Jnew{T,G,false})(Δ::Union{NamedTuple,Nothing,RefValue}) where {T,G}
+@generated function (back::Jnew{T,G,false})(Δ::Union{NamedTuple,Nothing,RefValue,ByRef}) where {T,G}
   !ismutabletype(T) && Δ == Nothing && return :nothing
-  Δ = G == Nothing ? :Δ :
-      Δ <: RefValue ? :(back.g[]) :
-      :(accum(back.g[], Δ))
   quote
-    x̄ = $Δ
-    $(G == Nothing || :(back.g[] = nt_nothing($Δ)))
+    x̄ = new_cotangent(back.g, Δ)
     (nothing, $(map(f -> :(x̄.$f), fieldnames(T))...))
   end
 end
 
-@generated function (back::Jnew{T,G,true})(Δ::Union{NamedTuple,Nothing,RefValue}) where {T,G}
+@generated function (back::Jnew{T,G,true})(Δ::Union{NamedTuple,Nothing,RefValue,ByRef}) where {T,G}
   !ismutabletype(T) && Δ == Nothing && return :nothing
-  Δ = G == Nothing ? :Δ : :(back.g)
   quote
-    x̄ = $Δ
-    $(G == Nothing || :($Δ = nt_nothing($Δ)))
+    x̄ = new_cotangent(back.g, Δ)
     (nothing, ($(map(f -> :(x̄.$f), fieldnames(T))...),))
   end
 end

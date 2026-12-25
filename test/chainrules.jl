@@ -575,10 +575,51 @@ end
         @test t.x == 1.0
         @test ChainRulesCore.backing(canonicalize(t)).x == 1.0
         @test 2t == Tangent{Any}(x = 2.0, y = ZeroTangent())
-        @test Zygote.wrap_chainrules_output(t + t) === ref
-        @test Zygote.wrap_chainrules_output([t]) == [ref]
+        @test typeof(t + t) == typeof(t)
+        @test Zygote.unref(Zygote.wrap_chainrules_output([t + 2t])) == [(x = 3.0, y = nothing)]
     end
-    @test ref[] === (x = 1.0, y = nothing)
+end
+
+# How a rule or adjoint gives the cotangent of a mutable object `y` on to its arguments
+mutable struct MutArg; x; end
+for r in (:adjoint, :rrule)
+    same, copied, plus, rebuilt, copies = Symbol.((:same_, :copied_, :plus_, :rebuilt_, :copies_), r)
+    @eval begin
+        $same(p) = p
+        $rebuilt(p) = p
+        $copied(p) = MutArg(p.x)
+        $plus(p, q) = MutArg(p.x + q.x)
+        $copies(ps) = map($copied, ps)
+    end
+end
+Zygote.@adjoint same_adjoint(p) = p, Δ -> (Δ,)
+Zygote.@adjoint copied_adjoint(p) = MutArg(p.x), Δ -> (Δ,)
+Zygote.@adjoint plus_adjoint(p, q) = MutArg(p.x + q.x), Δ -> (Δ, Δ)
+Zygote.@adjoint copies_adjoint(ps) = [MutArg(p.x) for p in ps], Δ -> (Δ,)
+ChainRulesCore.rrule(::typeof(same_rrule), p::MutArg) = p, Δ -> (NoTangent(), Δ)
+ChainRulesCore.rrule(::typeof(copied_rrule), p::MutArg) = MutArg(p.x), Δ -> (NoTangent(), Δ)
+ChainRulesCore.rrule(::typeof(plus_rrule), p::MutArg, q::MutArg) = MutArg(p.x + q.x), Δ -> (NoTangent(), Δ, Δ)
+ChainRulesCore.rrule(::typeof(copies_rrule), ps::Vector) = [MutArg(p.x) for p in ps], Δ -> (NoTangent(), Δ)
+ChainRulesCore.rrule(::typeof(rebuilt_rrule), p::MutArg) = p, Δ -> (NoTangent(), Tangent{MutArg}(x = Δ.x))
+
+@testset "cotangent of a mutable object passed on by an $name" for (name, same, copied, plus, copies) in (
+        ("adjoint", same_adjoint, copied_adjoint, plus_adjoint, copies_adjoint),
+        ("rrule", same_rrule, copied_rrule, plus_rrule, copies_rrule))
+    p = MutArg(3.0)
+    @test gradient(p -> same(p).x^2 + same(p).x + p.x, p) == ((x = 8.0,),)
+    @test gradient(p -> copied(p).x^2 + copied(p).x + same(p).x, p) == ((x = 8.0,),)
+    @test gradient(p -> copied(p).x^2 + p.x, p) == ((x = 7.0,),)
+    @test gradient(q -> copied(q.a).x^2 + q.a.x, (a = p,)) == ((a = (x = 7.0,),),)
+    @test gradient(x -> copied(MutArg(x)).x^2, 3.0) == (6.0,)
+    @test gradient(p -> plus(p, p).x^2, p) == ((x = 24.0,),)
+    @test gradient((p, q) -> plus(p, q).x^2 + p.x + 2q.x, p, MutArg(1.0)) == ((x = 9.0,), (x = 10.0,))
+    @test gradient(ps -> copies(ps)[1].x^2 + ps[1].x, [p]) == ([(x = 7.0,)],)
+    @test gradient(x -> gradient(p -> copied(p).x^3 + same(p).x^2, MutArg(x))[1].x, 2.0) == (14.0,)
+end
+
+@testset "rebuilt cotangent of a mutable argument that is returned" begin
+    @test gradient(p -> rebuilt_rrule(p).x^2 + p.x, MutArg(3.0)) == ((x = 7.0,),)
+    @test gradient(x -> rebuilt_rrule(MutArg(x)).x^2, 3.0) == (6.0,)
 end
 
 @testset "Lazy" begin

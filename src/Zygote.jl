@@ -34,6 +34,7 @@ using .Forward
 
 include("compiler/reverse.jl")
 include("compiler/emit.jl")
+include("compiler/byref.jl")
 include("compiler/chainrules.jl")
 include("compiler/interface.jl")
 include("compiler/show.jl")

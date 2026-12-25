@@ -70,6 +70,7 @@ struct IndexSum{T<:Tuple{Vararg{SingleIndexCotangent}}}
   terms::T
 end
 const IndexSumThunk = Thunk{<:IndexSum}
+const ElementSumThunk = Thunk{<:IndexSum{<:Tuple{ElementThunk,Vararg{ElementThunk}}}}
 const IndexedCotangent = Union{SingleIndexCotangent,IndexSumThunk}
 
 # For one or a few entries of an `X`
@@ -185,7 +186,13 @@ wrap_chainrules_input(t::EntryThunk) = wrap_chainrules_input(t.f())
 
 # A thunk gives the tangents of ChainRules, whose `ProjectTo` may be composed with it
 (c::ElementCotangent)() = wrap_chainrules_input(element_adjoint(c))
-unthunk_tangent(t::ElementThunk) = element_adjoint(t.f)
+unthunk_tangent(t::ElementThunk) = unthunk_tangent(element_adjoint(t.f))
+
+# A rule may pass the thunk on, but the `Ref` of a mutable object only as a `ByRef`.
+wrap_chainrules_input(t::Union{ElementThunk,ElementSumThunk}) =
+  _is_array_of_arrays(t) ? t : wrap_chainrules_input(unthunk_tangent(t))
+_is_array_of_arrays(t::ElementThunk) = t.f.x isa AbstractArray{<:AbstractArray{<:Number}}
+_is_array_of_arrays(t::ElementSumThunk) = _is_array_of_arrays(first(t.f.terms))
 
 function element_adjoint(c::ElementCotangent)
   dy = element_cotangent(c)
@@ -226,7 +233,7 @@ function _pullback(::AContext, ::typeof(element_thunk), x, project, dy, ind)
   function element_thunk_pullback(Δ)
     ddx = _unthunk(Δ)
     (dx === nothing || ddx === nothing) && return nothing
-    return (nothing, nothing, nothing, ddx[ind], nothing)
+    return (nothing, nothing, nothing, _unthunk_cotangent(dy, ddx[ind]), nothing)
   end
   return dx, element_thunk_pullback
 end

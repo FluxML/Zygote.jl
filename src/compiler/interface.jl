@@ -131,7 +131,14 @@ tailmemaybe(x::Tuple) = unthunk_tangent(Base.tail(x))
 # unthunking is essentially an identity operation on a lazy value, but
 # `@adjoint unthunk_tangent(x) = unthunk_tangent(x), ȳ -> (ȳ,)` is not enough to make
 # nested AD work, so define
-@adjoint tailmemaybe(xs::Tuple) = tailmemaybe(xs), x̄s -> ((nothing, x̄s...),)
+@adjoint tailmemaybe(xs::Tuple) = tailmemaybe(xs), x̄s -> ((nothing, _unthunk_cotangent(Base.tail(xs), x̄s)...),)
+
+# A `Ref` is unthunked into a `ByRef`, whose uses add to the cotangent of the `Ref` in the context.
+_unthunk_cotangent(x, x̄) = x̄
+_unthunk_cotangent(::RefValue, x̄) = nothing
+const Container = Union{Tuple,NamedTuple,AbstractArray}
+@generated _unthunk_cotangent(x::Container, x̄::Container) =
+  _holds_ref(x) ? :(map(_unthunk_cotangent, x, x̄)) : :x̄
 
 
 """

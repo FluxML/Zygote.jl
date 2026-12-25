@@ -604,7 +604,10 @@ end
   # Rules that pass the cotangent of the object on
   @test gradient(v -> v[1:1][1].x^2 + 7v[1:1][1].x + v[1].x, [MutX(3.0)]) == ([(x = 14.0,)],)
   @test gradient(v -> (w = v[[1, 1]]; w[1].x^2 + 7w[2].x), [Ref(3.0)]) == ([(x = 13.0,)],)
+  @test gradient(x -> deepcopy(MutX(x)).x^2, 3.0) == (6.0,)
+  @test gradient(v -> deepcopy(v).a.x^2 + v.a.x, ImmA(MutX(3.0))) == ((a = (x = 7.0,),),)
   @test gradient(x -> Zygote.hook(identity, MutX(x)).x^2, 3.0) == (6.0,)
+  @test gradient(x -> Zygote.hook(identity, ImmA([MutX(x)])).a[1].x^2, 3.0) == (6.0,)
 
   # A pullback with its own context, as in the docs
   recompute(f, x) = f(x)
@@ -618,6 +621,33 @@ end
   @test gradient(c -> c.x[1].x[2]^2, c) == ((x = (nothing, 4.0),),)
 
   @test gradient(x -> gradient(f, ImmA(MutX(x)))[1].a.x^2, 3.0) == (52.0,)
+end
+
+@testset "adjoints of functions that return a mutable object" begin
+  mutable struct MutXY; x; y; end
+  readwith(f, x) = MutXY(x, 2x)
+  Zygote.@adjoint readwith(f, x) = MutXY(x, 2x), Δ -> (nothing, f(Δ))
+  dx(f) = gradient(x -> (p = readwith(f, x); p.x^2 + p.y), 3.0)[1]
+  # The cotangent reads like a `NamedTuple`
+  @test dx(Δ -> Δ.x + 2Δ.y) == 8.0
+  @test dx(Δ -> ((; x, y) = Δ; x + 2y)) == 8.0
+  @test dx(Δ -> ((x, y) = Δ; x + 2y)) == 8.0
+  @test dx(Δ -> Δ[:x] + 2Δ[2] + length(Δ)) == 10.0
+  @test dx(Δ -> haskey(Δ, :x) && !haskey(Δ, :z) && keys(Δ) == propertynames(Δ) == (:x, :y) ? get(Δ, :z, 1.0) : 0.0) == 1.0
+  @test dx(Δ -> sum(map(d -> 2d, Δ))) == 14.0
+  @test dx(Δ -> sum(values(Δ)) + last(last(pairs(Δ)))) == 8.0
+  @test dx(Δ -> sum(merge((; Δ..., y = 0.0), (z = 1.0,)))) == 7.0
+  @test dx(Δ -> Δ === nothing ? 0.0 : Zygote.accum(Δ, (x = 1.0, y = nothing)).x) == 7.0
+  @test dx(Δ -> Δ == (x = 6.0, y = 1.0) ? 1.0 : 0.0) == 1.0
+  # ... and like a `Ref` of one, as before 0.7.7
+  @test dx(Δ -> Δ isa Ref ? Δ[].x : 0.0) == 6.0
+
+  nested(x) = (a = [MutXY(x, MutXY(x, x))],)
+  Zygote.@adjoint nested(x) = nested(x), Δ -> (Δ.a[1].x + Δ.a[1].y.x,)
+  @test gradient(x -> (q = nested(x); q.a[1].x^2 + 2q.a[1].y.x + q.a[1].x), 3.0) == (9.0,)
+
+  mutable struct MutNew; x; MutNew(args...) = new(args...); end
+  @test gradient(x -> (p = MutNew(x); p.x^2 + p.x), 3.0) == (7.0,)
 end
 
 @testset "NamedTuples" begin
