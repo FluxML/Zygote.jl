@@ -45,7 +45,8 @@ function ∇xlogy(x::Numeric, y::Numeric)
     dx = logy = log.(y)
     dy = x ./ y
     xlogy = x .* logy
-    result = @. ifelse(iszero(x) & !isnan(y), zero(xlogy), xlogy)
+    # not where the product is already zero, as nested AD would lose its derivative
+    result = @. ifelse(iszero(x) & !iszero(xlogy) & !isnan(y), zero(xlogy), xlogy)
     return result, dx, dy
 end
 
