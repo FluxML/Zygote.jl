@@ -623,7 +623,7 @@ _generates(::Type{<:Iterators.Enumerate{I}}) where {I} = _generates(I)
 _generates(::Type{<:Iterators.Take{I}}) where {I} = _generates(I)
 _generates(::Type{<:Union{Iterators.Zip{Is},Iterators.ProductIterator{Is}}}) where {Is} = any(_generates, fieldtypes(Is))
 @generated _has_generator(x) = _generates(x)
-@generated _any_generator(args::Tuple) = any(_generates, fieldtypes(args))
+@generated _collected_in_splat(args::Tuple) = any(T -> _generates(T) || T <: Base.ValueIterator, fieldtypes(args))
 
 # Calling the builtin directly avoids the inference recursion limit that the
 # Core._apply wrapper can trigger in nested splats (#1810).
@@ -638,7 +638,7 @@ _generates(::Type{<:Union{Iterators.Zip{Is},Iterators.ProductIterator{Is}}}) whe
 end
 
 @_adjoint_keepthunks! function Core._apply_iterate(::typeof(iterate), f, args...)
-  _any_generator(args) && return _splat_generators_pullback(__context__, f, args)
+  _collected_in_splat(args) && return _splat_generators_pullback(__context__, f, args)
   y, back = Core._apply_iterate(iterate, _pullback, (__context__, f), args...)
   st = map(_empty, args)
   y, function (Δ)
@@ -648,7 +648,8 @@ end
   end
 end
 
-# A splatted generator is collected first, see `_collect_generators`.
+# A splatted generator is collected first, see `_collect_generators`, and so are the values
+# of a dictionary, whose cotangent can't be a tuple.
 function _splat_generators_pullback(cx, f, args)
   xs_backs = map(arg -> _pullback(cx, _collect_if_generator, arg), args)
   y, back = _pullback(cx, Core._apply_iterate, iterate, f, map(first, xs_backs)...)

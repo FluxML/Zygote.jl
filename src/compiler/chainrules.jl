@@ -7,6 +7,16 @@
 @inline ZygoteRules.unthunk_tangent(r::Base.RefValue) = r[] = unthunk_tangent(r[])
 ZygoteRules.unthunk_tangent(d::IdDict) = IdDict([unthunk_tangent(k) => unthunk_tangent(v) for (k, v) in d])
 @non_differentiable unthunk_tangent(::IdDict)
+# In place, as the cotangent of a dictionary has to stay the one in the cache, see `grad_mut`.
+# With values of another type there are no thunks.
+function ZygoteRules.unthunk_tangent(d::Dict{<:Any,Any})
+  for (k, v) in d
+    v isa Number && continue
+    dv = unthunk_tangent(v)
+    dv === v || (d[k] = dv)
+  end
+  return d
+end
 
 
 struct ZygoteRuleConfig{CTX<:AContext} <: RuleConfig{Union{HasReverseMode,NoForwardsMode}}
