@@ -404,6 +404,13 @@ using StaticArrays: SVector
         @test Zygote.hessian(x -> sum(guarded.(x) .^ 2), [0.5, 1.0]) ≈ [2 0; 0 2]
     end
 
+    @testset "functions without a scalar rule are inlined in broadcasts (#1844)" begin
+        huber(e, δ) = ifelse(e < δ, e * e / 2, δ * (e - δ / 2))
+        code, _ = only(code_typed(Zygote.dual_function(huber), (Float32, Float32)))
+        @test !any(ex -> Meta.isexpr(ex, :invoke), code.code)
+        @test gradient(e -> sum(huber.(e, 0.5f0)), [0.2f0, 2f0]) == ([0.2f0, 0.5f0],)
+    end
+
     # https://github.com/FluxML/Zygote.jl/issues/1234
     @testset "rrule lookup ambiguities" begin
       @testset "unconfigured" begin

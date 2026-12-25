@@ -451,10 +451,12 @@ const DualConstants = Union{typeof.((floor, ceil, round, trunc, sign, zero, one)
 
 # `f` at the broadcast's `Dual`s, by its own scalar rule if it has one, which sees plain values:
 # a `Dual` can take another branch, as `iszero(Dual(0, 1))` is `false` (#1814).
+# Without `@inline`, Julia doesn't account for the partials being constants when it estimates the cost of
+# `f`, and often doesn't inline it, so that the loop isn't vectorized (#1844).
 @inline function _dual_call(f::F, args::Vararg{Any,N}) where {F,N}
-  Base.issingletontype(F) && !(F <: DualConstants) && _can_strip_duals(args) || return f(args...)
+  Base.issingletontype(F) && !(F <: DualConstants) && _can_strip_duals(args) || return @inline f(args...)
   rule = rrule(ZygoteRuleConfig(), f, map(_strip_dual, args)...)
-  return rule === nothing || !(first(rule) isa Number) ? f(args...) : _rule_dual(rule..., args)
+  return rule === nothing || !(first(rule) isa Number) ? (@inline f(args...)) : _rule_dual(rule..., args)
 end
 # The gradient of a pullback calls it within itself. Julia 1.10 would stop inferring there, which
 # fails to compile in a GPU kernel (#1827).
