@@ -243,6 +243,9 @@ end
   @test gradcheck(x -> LogExpFunctions.xlogy(x[1], x[2]), [1.0, 2.0])
   @test gradcheck(x -> LogExpFunctions.xlogy(x[1], x[2]), [0.0, 2.0])
   @test gradtest((x,y) -> LogExpFunctions.xlogy.(x,y), (3,3), (3,3))
+  # second order at `x == 0`, where the value is zero but not its derivative
+  @test Zygote.hessian_reverse(x -> LogExpFunctions.xlogy(x[1], 2.0)^2, [0.0]) ≈ [2log(2)^2;;]
+  @test Zygote.hessian_reverse(x -> sum(LogExpFunctions.xlogy.(x, [2.0]) .^ 2), [0.0]) ≈ [2log(2)^2;;]
 end
 
 @testset "logistic" begin
