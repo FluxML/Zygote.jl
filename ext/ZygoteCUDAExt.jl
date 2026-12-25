@@ -2,11 +2,11 @@ module ZygoteCUDAExt
 
 using CUDA: CUDA, CuArray
 @static if isdefined(CUDA, :cuSPARSE)
-    using CUDA.cuSPARSE: CuSparseMatrixCSC
+    using CUDA.cuSPARSE: CuSparseMatrix, CuSparseMatrixCSC, CuSparseVector
 else
-    using CUDA.CUSPARSE: CuSparseMatrixCSC
+    using CUDA.CUSPARSE: CuSparseMatrix, CuSparseMatrixCSC, CuSparseVector
 end
-using ChainRulesCore: ChainRulesCore, ProjectTo, project_type
+using ChainRulesCore: ChainRulesCore, NoTangent, ProjectTo, @non_differentiable, project_type, unthunk
 import Random, Zygote
 
 function Zygote._checkpoint_cuda_rng_state(::Val{:CUDA})
@@ -31,6 +31,38 @@ end
 function Random.rand!(rng::CUDA.RNG, A::CuArray{D}) where {D<:Zygote.FwdRevDual}
     return Random.rand!(rng, A, Random.SamplerType{D}())
 end
+
+# The sizes have no gradient, as on the CPU.
+@non_differentiable CUDA.ones(::Any...)
+@non_differentiable CUDA.zeros(::Any...)
+@non_differentiable CUDA.rand(::Any...)
+@non_differentiable CUDA.randn(::Any...)
+@non_differentiable CUDA.rand_logn(::Any...)
+@non_differentiable CUDA.rand_poisson(::Any...)
+@non_differentiable CUDA.seed!(::Any...)
+
+# With keywords, differentiate the draws as a function of standard ones. An `rrule` can't give their gradient.
+function Zygote._pullback(cx::Zygote.AContext, ::Core.kwftype(typeof(CUDA.randn)), kws::NamedTuple,
+                          f::Union{typeof(CUDA.randn), typeof(CUDA.rand_logn)}, args...)
+    y, back = Zygote._pullback(cx, _scale_draws, f, CUDA.randn(args...), kws)
+    function randn_kw_pullback(ȳ)
+        dxs = back(ȳ)
+        return dxs === nothing ? nothing : (nothing, last(dxs), nothing, map(_ -> nothing, args)...)
+    end
+    return y, randn_kw_pullback
+end
+_scale_draws(::typeof(CUDA.randn), z, kws) = _scale_draws(z; kws...)
+_scale_draws(::typeof(CUDA.rand_logn), z, kws) = exp.(_scale_draws(z; kws...))
+_scale_draws(z; mean = 0, stddev = 1) = eltype(z)(mean) .+ eltype(z)(stddev) .* z
+
+function ChainRulesCore.rrule(::typeof(CUDA.fill), x, dims...)
+    project = ProjectTo(x)
+    fill_pullback(ȳ) = (NoTangent(), project(sum(unthunk(ȳ))), map(_ -> NoTangent(), dims)...)
+    return CUDA.fill(x, dims...), fill_pullback
+end
+
+# These aren't `AnyGPUArray`s.
+Zygote._source_cotangent(::Union{CuSparseMatrix, CuSparseVector}, Δ) = Δ
 
 # NNlib has atomics for 16-bit floats too.
 Zygote.has_atomic_add(::CuArray{<:AbstractFloat}) = true

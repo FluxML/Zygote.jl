@@ -62,6 +62,47 @@ end
   @test gradient(x -> sum(collect(x)), cu(r))[1] isa CUDA.CuArray
   @test gradient((x,cy) -> sum(x * Array(cy)) + sum(cy'), r, cu(r))[2] isa CUDA.CuArray
   @test collect(gradient(x -> sum(abs2, Array(x)), cu(r))[1]) ≈ gradient(x -> sum(abs2, Array(x)), r)[1]
+
+  # https://github.com/FluxML/Zygote.jl/issues/795 : not only an `Array`
+  b = r .> 0.5
+  @testset "$f" for f in (cu, CuArray, CuArray{Float32})
+    @test collect(gradient(x -> sum(x .* f(b)), cu(r))[1]) == b
+  end
+  @test gradient(b -> sum(cu(b)), b) == (nothing,)
+  @test gradient(x -> sum(abs2, CuArray(view(x, 1:2, :))), r)[1] ≈ [2 .* r[1:2, :]; zeros(1, 3)]
+  @test gradient(x -> sum(abs2, CuArray{Float64}(x)), cu(r))[1] isa CuArray{Float32}
+  @test gradient(x -> sum(abs2, CuArray(x)), cu(sparse(r)))[1] isa CuSparseMatrixCSC
+  @test gradient(x -> sum(abs2, CuArray(x)), cu(sparse(r[:, 1])))[1] isa CuArray
+end
+
+# https://github.com/FluxML/Zygote.jl/issues/730
+@testset "constructors of CuArrays" begin
+  x = cu(Float32[1, 2])
+  @testset "$f" for f in (CUDA.ones, CUDA.zeros, CUDA.rand, CUDA.randn, CUDA.rand_logn, CUDA.rand_poisson)
+    dx, dn = gradient((x, n) -> sum(x) * length(f(n)), x, 3)
+    @test collect(dx) == [3, 3] && dn === nothing
+    T = eltype(f(1))
+    @test collect(gradient(x -> sum(x) * length(f(T, (3, 2))), x)[1]) == [6, 6]
+  end
+  @test collect(gradient(x -> sum(x .* CUDA.ones(size(x)...)), x)[1]) == [1, 1]
+  @test gradient(x -> sum(x .* CUDA.rand_logn(2; mean = 0.0, stddev = 1.0)), x)[1] isa CuArray
+  @testset "keywords of $f" for (f, g) in ((CUDA.randn, identity), (CUDA.rand_logn, exp))
+    draw(μ, σ) = (CUDA.seed!(1); f(Float32, 4; mean = μ, stddev = σ))
+    CUDA.seed!(1)
+    z = collect(CUDA.randn(Float32, 4))
+    y, back = pullback(draw, 0.5, 2f0)
+    @test y isa CuArray{Float32} && collect(y) ≈ g.(0.5f0 .+ 2f0 .* z) ≈ collect(draw(0.5, 2f0))
+    dg = g === exp ? collect(y) : ones(4)
+    @test all(back(CUDA.ones(Float32, 4)) .≈ (sum(dg), sum(dg .* z)))
+    @test gradient(σ -> sum(f(3; stddev = σ)), 2.0)[1] isa Float64
+  end
+  @test collect(gradient(x -> (CUDA.seed!(1); sum(x)), x)[1]) == [1, 1]
+  @test collect(gradient(x -> sum(x) * length(CuArray{Float32}(undef, 3)), x)[1]) == [3, 3]
+
+  @testset "fill($v, $dims...)" for (v, dims) in ((3f0, (2, 3)), (1f0 + 2f0im, ((2, 3),)), (3, (2,)), (true, (2,)))
+    @test gradient((v, dims...) -> sum(abs2, CUDA.fill(v, dims...)), v, dims...) ==
+          gradient((v, dims...) -> sum(abs2, fill(v, dims...)), v, dims...)
+  end
 end
 
 @testset "broadcasting" begin
