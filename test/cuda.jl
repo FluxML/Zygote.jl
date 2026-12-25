@@ -10,6 +10,7 @@ using FillArrays: Fill
 using ChainRulesCore: ChainRulesCore, ProjectTo, NoTangent, unthunk
 using Zygote: Grads
 using Random: Random, randn!
+using StaticArrays: SVector
 import FiniteDifferences
 import ForwardDiff
 import NNlib
@@ -349,6 +350,33 @@ end
   @test dx isa CuArray{Float32}
   @test dz isa CuArray{ComplexF32}
   @test (collect(dx), collect(dz)) == (Float32[8, 320], ComplexF32[8 + 16im, 720])
+end
+
+# More cases on JLArrays, in chainrules.jl
+struct Moments{T}; μ::T; σ::T; end
+@testset "broadcasts of structs (#1116)" begin
+  same(a, b) = a ≈ b
+  same(a::NamedTuple, b::NamedTuple) = keys(a) == keys(b) && all(map(same, Tuple(a), Tuple(b)))
+  same(a::CuArray, b::Array) = all(map(same, Array(a), b))
+  gpu(x) = x isa Array ? cu(x) : x
+  logdensity(d, y) = -abs2((y - d.μ) / d.σ) / 2
+  shift(d, v, s) = Moments(d.μ + v * s, d.σ)
+  μ, σ, y = Float32[0.1, 0.2, 0.3], Float32[0.5, 0.7, 0.9], Float32[1, 2, 3]
+  z = ComplexF32[1 + 2im, 3 - im, -im]
+  for (f, args...) in [
+      ((μ, σ, y) -> (d = Moments.(μ, σ); sum(logdensity.(d, y)) + sum(d -> d.μ * d.σ, d)), μ, σ, y),
+      ((v, x) -> sum(norm.(v .* x)), [SVector{3}(1f0, i, -i) for i in 1:3], 2f0),
+      ((d, y, s) -> sum(d -> d.μ^2 * d.σ, shift.(d, y', s)), Moments.(μ, σ), y, 0.1f0),
+      ((μ, z) -> (d = ((μ, z) -> (a = (z, 2), b = SVector(μ, 2μ))).(μ, z); sum(d -> abs2(d.a[1]) * sum(d.b), d)), μ, z),
+      ((y, d) -> sum(y -> logdensity(d, y), y), y, Moments(1f0, 2f0)),
+    ]
+    @test all(map(same, gradient(f, map(gpu, args)...), gradient(f, args...)))
+  end
+  @test first(pullback((μ, σ) -> Moments.(μ, σ), cu(μ), cu(σ))) isa CuArray{Moments{Float32}}
+
+  loss(μ, σ) = sum(d -> d.μ^2 * d.σ, Moments.(μ, σ))
+  g = gradient((μ, σ) -> sum(abs2, gradient(loss, μ, σ)[1]), cu(μ), cu(σ))
+  @test all(map(same, g, (8 .* μ .* σ .^ 2, 8 .* μ .^ 2 .* σ)))
 end
 
 # Nested dot-broadcasts are differentiated as one broadcast of `Dual`s, but for nodes with their own rules. #1695

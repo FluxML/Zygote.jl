@@ -396,13 +396,13 @@ ForwardDiff.:≺(::Type{BroadcastTag}, ::Type{BroadcastTag}) =
 @inline dual(x, i, ::Val{N}, ::Val{C}) where {N,C} = x
 @inline dual(x::Bool, i, ::Val{N}, ::Val{false}) where {N} = x
 @inline dual(x::Bool, i, ::Val{N}, ::Val{true}) where {N} = x
-@inline dual(x::Real, i, ::Val{N}, ::Val{false}) where {N} = Dual{BroadcastTag}(x, ntuple(==(i), N))
-@inline dual(x::Real, i, ::Val{N}, ::Val{true}) where {N} = Dual{BroadcastTag}(x, ntuple(==(i), 2N))
+@inline dual(x::Real, i, ::Val{N}, ::Val{false}) where {N} = Dual{BroadcastTag}(x, ntuple(==(i), Val(N)))
+@inline dual(x::Real, i, ::Val{N}, ::Val{true}) where {N} = Dual{BroadcastTag}(x, ntuple(==(i), Val(2N)))
 # For complex since ForwardDiff.jl doesn't play nicely with complex numbers we
 # construct a Complex dual number and tag the real and imaginary parts separately
 @inline function dual(x::Complex{T}, i, ::Val{N}, ::Val{C}) where {T,N,C}
-    re_dual = Dual{BroadcastTag}(real(x), ntuple(==(i), 2N))
-    im_dual = Dual{BroadcastTag}(imag(x), ntuple(==(N+i), 2N))
+    re_dual = Dual{BroadcastTag}(real(x), ntuple(==(i), Val(2N)))
+    im_dual = Dual{BroadcastTag}(imag(x), ntuple(==(N+i), Val(2N)))
     return Complex(re_dual, im_dual)
 end
 
@@ -432,7 +432,7 @@ _iscomplex(_) = false
 
 function dualize(args::Vararg{Any, N}) where {N}
     has_complex = Val(any(_iscomplex, args))
-    ds = map(args, ntuple(identity, N)) do x, i
+    ds = map(args, ntuple(identity, Val(N))) do x, i
         return dual(x, i, Val(N), has_complex)
     end
     return ds
@@ -452,7 +452,7 @@ const DualConstants = Union{typeof.((floor, ceil, round, trunc, sign, zero, one)
 # `f` at the broadcast's `Dual`s, by its own scalar rule if it has one, which sees plain values:
 # a `Dual` can take another branch, as `iszero(Dual(0, 1))` is `false` (#1814).
 @inline function _dual_call(f::F, args::Vararg{Any,N}) where {F,N}
-  Base.issingletontype(F) && !(F <: DualConstants) || return f(args...)
+  Base.issingletontype(F) && !(F <: DualConstants) && _can_strip_duals(args) || return f(args...)
   rule = rrule(ZygoteRuleConfig(), f, map(_strip_dual, args)...)
   return rule === nothing || !(first(rule) isa Number) ? f(args...) : _rule_dual(rule..., args)
 end
@@ -480,12 +480,15 @@ end
   _sum_partials(map((dx, x) -> _chain_partials(_rule_tangent(dx), x), Base.tail(dxs), args)...)
 @inline _rule_tangent(dx) = unthunk(dx)
 @inline _rule_tangent(::ChainRulesCore.NotImplemented) = NaN
-@inline _chain_partials(dx, x) = nothing
+@inline _chain_partials(dx, x) = _struct_partials(dx, x, _npartials(x))
 @inline _chain_partials(dx, x::Dual{BroadcastTag}) = _scale_partials(real, dx, partials(x))
 @inline _chain_partials(dx, x::Complex{<:Dual{BroadcastTag}}) =
   _sum_partials(_scale_partials(real, dx, partials(real(x))), _scale_partials(imag, dx, partials(imag(x))))
 @inline _scale_partials(part, dx, ps) = map(p -> _pow_grad(part(dx), p), ps.values)
 @inline _scale_partials(part, ::AbstractZero, ps) = nothing
+@inline _struct_partials(dx, x, ::Nothing) = nothing
+@inline _struct_partials(dx, x, ::Val{n}) where {n} = ntuple(i -> _dual_partial(dx, x, i), Val(n))
+@inline _struct_partials(::AbstractZero, x, ::Val) = nothing
 
 @inline _sum_partials() = nothing
 @inline _sum_partials(a) = a
@@ -521,35 +524,18 @@ _dual_valtype(::Type{T}) where {T} = T
 _dual_valtype(::Type{Dual{BroadcastTag,V,N}}) where {V,N} = V
 _dual_valtype(::Type{Complex{Dual{BroadcastTag,V,N}}}) where {V,N} = Complex{V}
 
-# Does this (possibly nested) type contain one of the broadcast's `Dual`s anywhere?
-_has_dual(::Type{<:Dual{BroadcastTag}}) = true
-_has_dual(::Type{<:Complex{<:Dual{BroadcastTag}}}) = true
-_has_dual(::Type{T}) where {T<:Tuple} = any(_has_dual, fieldtypes(T))
-_has_dual(::Type) = false
-_has_dual(::Type{Union{}}) = false
-
-# Recursively strip the broadcast's `Dual`s from an output element,
-# descending into `Tuple`s (e.g. the result of `broadcast(tuple, x, y)`).
+# Recursively strip the broadcast's `Dual`s from a value, descending into `Tuple`s and structs.
 @inline _strip_dual(x::Dual{BroadcastTag}) = value(x)
 @inline _strip_dual(x::Complex{<:Dual{BroadcastTag}}) = Complex(value(real(x)), value(imag(x)))
-@inline _strip_dual(x::Tuple) = map(_strip_dual, x)
-@inline _strip_dual(x) = x
 
-# Contract an incoming cotangent element `ȳ1` with the partials of the output
-# element `o1` w.r.t. the i-th broadcast argument, descending into `Tuple`s.
-@inline _dual_partial(ȳ1::Number, o1::Dual{BroadcastTag}, i) = ȳ1 * partials(o1, i)
+# Contract an incoming cotangent element `ȳ1` with the partials of the output element `o1` w.r.t. the
+# i-th broadcast argument, descending into `Tuple`s and structs.
+@inline _dual_partial(ȳ1::Number, o1::Dual{BroadcastTag}, i) = _times_partial(ȳ1, partials(o1, i))
 @inline _dual_partial(ȳ1::Number, o1::Complex{<:Dual{BroadcastTag}}, i) =
-  real(ȳ1) * partials(real(o1), i) + imag(ȳ1) * partials(imag(o1), i)
-@inline _dual_partial(ȳ1::Tuple, o1::Tuple, i) = _dual_partial_sum(false, ȳ1, o1, i)
-@inline _dual_partial(ȳ1, o1, i) = false  # missing cotangent component, or no partials → zero contribution
+  _times_partial(real(ȳ1), partials(real(o1), i)) + _times_partial(imag(ȳ1), partials(imag(o1), i))
 
-# A left fold like `mapreduce`, which on Julia 1.10 indexes heterogeneous tuples at runtime
-# and fails to compile in a GPU kernel. `false + x === x`, so the sum is unchanged.
-@inline _dual_partial_sum(acc, ȳ1::Tuple, o1::Tuple, i) =
-  _dual_partial_sum(acc + _dual_partial(first(ȳ1), first(o1), i), Base.tail(ȳ1), Base.tail(o1), i)
-@inline _dual_partial_sum(acc, ::Tuple{}, ::Tuple, i) = acc
-@inline _dual_partial_sum(acc, ::Tuple, ::Tuple{}, i) = acc
-@inline _dual_partial_sum(acc, ::Tuple{}, ::Tuple{}, i) = acc
+# An infinite cotangent of a component doesn't spoil the gradient of the arguments that it doesn't depend on.
+@inline _times_partial(ȳ1, p) = isfinite(ȳ1) ? ȳ1 * p : _pow_grad(ȳ1, p)
 
 # Forward mode also differentiates w.r.t. the floating-point fields of `f` (e.g. variables
 # captured by a closure), which the GPU path has no other way to reach (#1701), also when
@@ -563,7 +549,7 @@ _float_leaf(::Type) = false
 # without any is `nothing`. This and the next helpers work on types, for the generators below.
 function _float_tree(T)
   _float_leaf(T) && return T
-  (isconcretetype(T) && isstructtype(T) && !ismutabletype(T) && !(T <: Union{Number, AbstractArray})) ||
+  (isconcretetype(T) && isstructtype(T) && !ismutabletype(T) && !(T <: Union{Real, AbstractRange})) ||
     return nothing
   ts = Any[_float_tree(fieldtype(T, i)) for i in 1:fieldcount(T)]
   return all(isnothing, ts) ? nothing : ts
@@ -572,8 +558,21 @@ end
 _dual_leaftype(::Type{T}, n) where {T<:Real} = Dual{BroadcastTag, promote_type(T, Bool), n}
 _dual_leaftype(::Type{Complex{T}}, n) where {T} = Complex{_dual_leaftype(T, n)}
 
-# The type of a `T` with fields of types `S`, valid when each changed field is typed by its own
-# type parameter (as for closures), else `nothing`.
+# Give `params`, those of the variables `vars`, the values that turn the type `D` of a field into `S`.
+function _match_params!(params, vars, D, S)
+  k = findfirst(v -> v === D, vars)
+  if k !== nothing
+    params[k] = S
+  elseif D isa Core.TypeofVararg  # as in an `NTuple{N,T}`
+    isdefined(D, :T) && _match_params!(params, vars, D.T, S)
+  elseif D isa DataType && S isa DataType && D.name === S.name && !isempty(D.parameters)
+    n = length(D.parameters)
+    foreach(i -> _match_params!(params, vars, D.parameters[min(i, n)], S.parameters[i]), eachindex(S.parameters))
+  end
+end
+
+# The type of a `T` with fields of types `S`, valid when the type parameters of `T` determine those
+# of the changed fields (as for closures), else `nothing`.
 function _retype(T, S)
   T <: Tuple && return Tuple{S...}
   T <: NamedTuple && return NamedTuple{fieldnames(T), Tuple{S...}}
@@ -585,13 +584,13 @@ function _retype(T, S)
   end
   params = Any[T.parameters...]
   for (i, Si) in enumerate(S)
-    Si == fieldtype(T, i) && continue
-    k = findfirst(v -> v === body.types[i], vars)
-    (k === nothing || !(vars[k].lb <: Si <: vars[k].ub)) && return nothing
-    params[k] = Si
+    Si == fieldtype(T, i) || _match_params!(params, vars, body.types[i], Si)
   end
-  R = W{params...}
-  return fieldtypes(R) == Tuple(S) ? R : nothing
+  R = try W{params...} catch; return nothing end  # out of a parameter's bounds
+  fieldtypes(R) == Tuple(S) || return nothing
+  # An `Adjoint{T,<:SVector{3,T}}`, say, whose `T` is not that of its field any more.
+  T <: AbstractArray && R !== T && eltype(R) === eltype(T) && return nothing
+  return R
 end
 
 # With the leaves of `tree` as `Dual`s of `n` partials, the type of a copy of a `T`, and the
@@ -622,7 +621,7 @@ function _dual_plan(F)
 end
 
 # The paths, as in `f.a.b` or `f.t[1]`, to the leaves of `tree` not in `kept`.
-function _lost_leaves(T, tree, kept, path = "f", out = String[])
+function _lost_leaves(T, tree, kept, path, out = String[])
   tree === nothing && return out
   if tree isa Type
     kept === nothing && push!(out, path)
@@ -635,6 +634,13 @@ function _lost_leaves(T, tree, kept, path = "f", out = String[])
   return out
 end
 
+_construct(R, fs) = R <: Tuple ? :(($(fs...),)) : R <: NamedTuple ? :($R(($(fs...),))) :
+  :(__splatnew__($R, ($(fs...),)))
+
+# A copy of `ex` with `leaf(x)` in place of each leaf `x` in the tree `t` of a `_dual_plan`.
+_rebuild(leaf, ex, t) = t === nothing ? ex : t isa Type ? leaf(ex) :
+  _construct(t[1], [_rebuild(leaf, :(getfield($ex, $i)), c) for (i, c) in enumerate(t[2])])
+
 # A copy of `f` with its floating-point leaves as `Dual`s where it can hold them (`f` itself if
 # nowhere), or `nothing` if it has none.
 @generated function _dualize_fields(f::F) where {F}
@@ -643,14 +649,15 @@ end
   ls = _dual_leaves(kept)
   N, C = Val(length(ls)), Val(n > length(ls))
   k = 0
-  function build(ex, t)
-    t === nothing && return ex
-    t isa Type && return :(dual($ex, $(k += 1), $N, $C))
-    R, fs = t[1], [build(:(getfield($ex, $i)), c) for (i, c) in enumerate(t[2])]
-    R <: Tuple ? :(($(fs...),)) : R <: NamedTuple ? :($R(($(fs...),))) : :(__splatnew__($R, ($(fs...),)))
-  end
-  return build(:f, kept)
+  return _rebuild(ex -> :(dual($ex, $(k += 1), $N, $C)), :f, kept)
 end
+
+# Likewise, with all of the `n` partials zero (`f` itself if it has no leaves, or `n` is `nothing`).
+@generated _zero_duals(f::F, ::Val{n}) where {F, n} =
+  _rebuild(ex -> :(_zero_dual($ex, Val(n))), :f, last(_dual_plan(F, _float_tree(F), n)))
+_zero_duals(f, ::Nothing) = f
+@inline _zero_dual(x::Real, ::Val{n}) where {n} = Dual{BroadcastTag}(x, ntuple(_ -> false, Val(n)))
+@inline _zero_dual(x::Complex, n) = Complex(_zero_dual(real(x), n), _zero_dual(imag(x), n))
 
 # The leaves of `f` that `_dualize_fields(f)` turns into `Dual`s, in the order of their partials.
 @generated function _dual_leaf_values(f::F) where {F}
@@ -662,66 +669,219 @@ end
   return :(($(exs...),))
 end
 
-# The cotangent of an `F`, given those of the leaves of `_dual_leaf_values`.
+# The cotangent of an `F`, given those of the leaves of `_dual_leaf_values`: a `NamedTuple` for a struct,
+# but an array or a number for one, as an `SVector`.
 @generated function _dual_leaves_tangent(::Type{F}, grads) where {F}
   _, kept, _ = _dual_plan(F)
   k = 0
-  function build(T, t)
-    t === nothing && return nothing
-    t isa Type && return :(grads[$(k += 1)])
+  function build(T, t)  # and its type
+    t === nothing && return nothing, Nothing
+    t isa Type && (k += 1; return :(grads[$k]), fieldtype(grads, k))
     fs = [build(fieldtype(T, i), c) for (i, c) in enumerate(t[2])]
-    T <: Tuple ? :(($(fs...),)) : :(NamedTuple{$(fieldnames(T))}(($(fs...),)))
+    S = map(last, fs)
+    R = T <: Tuple ? Tuple{S...} :
+      T <: Union{AbstractArray, Number} && !(Nothing in S) ? _retype(T, S) : nothing
+    R === nothing && (R = NamedTuple{fieldnames(T), Tuple{S...}})
+    return _construct(R, map(first, fs)), R
   end
-  return build(F, kept)
+  return first(build(F, kept))
 end
 
 # With `all`, all the leaves, as when calling `f` with `Dual`s fails.
-@generated function _lost_dual_leaves(::Type{F}, ::Val{all}) where {F, all}
+@generated function _lost_dual_leaves(::Type{F}, ::Val{all}, ::Val{name}) where {F, all, name}
   tree, kept, _ = _dual_plan(F)
-  return Tuple(_lost_leaves(F, tree, all ? nothing : kept))
+  return Tuple(_lost_leaves(F, tree, all ? nothing : kept, string(name)))
 end
 
-@noinline function _warn_lost_dual_leaves(F, lost, failed)
-  why = failed ?
+@noinline function _warn_lost_dual_leaves(f, F, lost, failed)
+  role() = f isa F ? "`f::$F` is broadcast over a GPU array" :
+    "`x::$F` is an element of an argument of a function `f::$(typeof(f))` broadcast over a GPU array"
+  why = F isa Union ? "the elements are of several types" : failed ?
     "calling `f` with `ForwardDiff.Dual`s in their place fails, e.g. at a type assertion or `Float32(x)`" :
     "`ForwardDiff.Dual`s don't fit in a field of a concrete type, unlike one typed by a type parameter"
   @warn """Zygote returns `nothing` for the gradient with respect to $(join(lost, ", ")), where \
-           `f::$F` is broadcast over a GPU array, as forward mode can't differentiate them: $why.""" maxlog=1 _id=Symbol(:dual_leaves_, objectid(F))
+           $(role()), as forward mode can't differentiate them: $why.""" maxlog=1 _id=Symbol(:dual_leaves_, objectid((typeof(f), F)))
 end
 
 @inline _field_partial(ȳ1, o1, ::Real, i, n) = _dual_partial(ȳ1, o1, i)
 @inline _field_partial(ȳ1, o1, ::Complex, i, n) = Complex(_dual_partial(ȳ1, o1, i), _dual_partial(ȳ1, o1, n + i))
 
-# The cotangent of `f`, through `fd = _dualize_fields(f)` evaluated at the plain
-# `args`, so that the partials of the fields and of the arguments never mix.
-function _dual_fields_grad(f::F, fd, ȳ, args...) where {F}
-  T = Broadcast.combine_eltypes(fd, args)
-  failed = !isconcretetype(T)
-  lost = _lost_dual_leaves(F, Val(failed))
-  isempty(lost) || _warn_lost_dual_leaves(F, lost, failed)
-  (failed || !_has_dual(T)) && return nothing
-  leaves = _dual_leaf_values(f)
-  n = length(leaves)
-  grads = map(leaves, ntuple(identity, Val(n))) do x, i
-    bc = Broadcast.broadcasted((ȳ1, xs...) -> _field_partial(ȳ1, fd(xs...), x, i, n), ȳ, args...)
-    sum(Broadcast.instantiate(bc))
+# Structs
+# -------
+
+# Likewise, the elements of the arguments and of the output can be structs with numbers in their fields,
+# such as a tuple, an `SVector` or a `NamedTuple` (#1116).
+
+# The number of partials of the broadcast's `Dual`s in the fields of a `T`, or `nothing` without any.
+function _dual_npartials(T::Type)
+  T isa DataType && isbitstype(T) || return nothing
+  T <: Dual{BroadcastTag} && return ForwardDiff.npartials(T)
+  T <: Real && return nothing
+  for S in fieldtypes(T)
+    n = _dual_npartials(S)
+    n === nothing || return n
   end
-  return _dual_leaves_tangent(F, grads)
+  return nothing
 end
+@generated _npartials(x) = (n = _dual_npartials(x); n === nothing ? nothing : Val(n))
+@generated _has_dual(::Type{T}) where {T} = _dual_npartials(T) !== nothing
+
+# A `T` with plain values in place of the `Dual`s, or `nothing` if it can't hold them.
+function _strip_type(T)
+  _dual_npartials(T) === nothing && return T
+  T <: Union{Real, Complex} && return _dual_valtype(T)
+  S = map(_strip_type, fieldtypes(T))
+  return any(isnothing, S) ? nothing : _retype(T, S)
+end
+@generated _can_strip_duals(args::Tuple) = all(T -> _strip_type(T) !== nothing, fieldtypes(args))
+# The code for a value `ex` of type `T`. It has no recursive calls, which Julia 1.10 doesn't infer.
+_strip_expr(T, ex) = _dual_npartials(T) === nothing ? ex : T <: Union{Real, Complex} ? :(_strip_dual($ex)) :
+  _construct(_strip_type(T), [_strip_expr(fieldtype(T, i), :(getfield($ex, $i))) for i in 1:fieldcount(T)])
+@generated _strip_dual(x) = _strip_type(x) === nothing ? :x : _strip_expr(x, :x)
+
+# Whether a `Dual` in `x` has a nonzero `j`-th partial.
+_has_partial_expr(T, ex) = _dual_npartials(T) === nothing ? false : T <: Dual ? :(!iszero(partials($ex, j))) :
+  foldr((a, b) -> :($a || $b), (_has_partial_expr(fieldtype(T, i), :(getfield($ex, $i))) for i in 1:fieldcount(T)); init = false)
+@generated _has_partial(x, j) = _has_partial_expr(x, :x)
+
+# The cotangent of a struct has those of its fields, by name. That of an array can also be another array.
+function _partial_expr(Y, O, ȳ1, o1)
+  (_dual_npartials(O) === nothing || Y <: Union{Nothing, AbstractZero}) && return false
+  Y <: Union{Real, Complex} && O <: Union{Real, Complex} && return :(_dual_partial($ȳ1, $o1, i))
+  Y <: Tangent && return _partial_expr(Y.parameters[2], O, :(ChainRulesCore.backing($ȳ1)), o1)
+  if (Y <: NamedTuple || Base.typename(Y) === Base.typename(O)) && fieldnames(Y) ⊆ fieldnames(O)
+    ds = (_partial_expr(fieldtype(Y, k), fieldtype(O, k), :(getfield($ȳ1, $(QuoteNode(k)))), :(getfield($o1, $(QuoteNode(k)))))
+          for k in fieldnames(Y))
+    return foldl((a, b) -> :($a + $b), ds; init = false)
+  end
+  Y <: AbstractArray && O <: AbstractArray && return :(_dual_partial_elements($ȳ1, $o1, i))
+  return :(throw(ArgumentError("mismatched cotangent")))  # before the kernel, by `_contract_broadcast`
+end
+@generated _dual_partial(ȳ1, o1, i) = _partial_expr(ȳ1, o1, :ȳ1, :o1)
+@inline function _dual_partial_elements(ȳ1, o1, i)
+  k1, ks = Iterators.peel(eachindex(ȳ1, o1))
+  return foldl((acc, k) -> acc + _dual_partial(ȳ1[k], o1[k], i), ks; init = _dual_partial(ȳ1[k1], o1[k1], i))
+end
+
+# Whether `T`s have no floating-point numbers, so that the gradient of a broadcast returning them is zero.
+_discrete_type(T) = T isa Union ? _discrete_type(T.a) && _discrete_type(T.b) :
+  isbitstype(T) && !_float_leaf(T) && all(_discrete_type, fieldtypes(T))
+@generated _is_discrete(::Type{T}) where {T} = _discrete_type(T)
+
+# The lazy broadcast over the output's cotangent and `args` of a `g` contracting it with the output's partials.
+function _contract_broadcast(g, f, ȳ, args...)
+  ȳs = _is_element(ȳ, args...) ? Ref(ȳ) : ȳ
+  _check_contraction(g, f, ȳs, args...)
+  return Broadcast.broadcasted(g, ȳs, args...)
+end
+# Whether `ȳ` is the cotangent of a single struct, returned by a broadcast over 0-dim arrays.
+_is_element(ȳ, args...) = !(ȳ isa Number) && Broadcast.combine_axes(args...) === ()
+_check_contraction(g, f, ȳ, args...) =
+  isconcretetype(Broadcast.combine_eltypes(g, (ȳ, args...))) || throw(ArgumentError(
+    "cannot pull back a cotangent with elements of type $(eltype(ȳ)) through the broadcast of `$f` over a " *
+    "GPU array, whose elements are of type $(Broadcast.combine_eltypes(f, args))"))
+@non_differentiable _is_element(::Any...)
+@non_differentiable _check_contraction(::Any...)
+
+@noinline _throw_not_dualizable(f, args...) = throw(ArgumentError(
+  "cannot differentiate the broadcast of `$f` over a GPU array, whose elements are of type " *
+  "$(Broadcast.combine_eltypes(f, args)): calling `f` with `ForwardDiff.Dual`s fails, e.g. as they don't fit " *
+  "in a field of a concrete type, nor next to a plain number in fields of one type. If its gradient isn't " *
+  "needed, wrap it in `ChainRulesCore.ignore_derivatives`"))
+
+_struct_with_floats(T) = T isa Union ? _struct_with_floats(T.a) || _struct_with_floats(T.b) :
+  !(T <: Union{Real, Complex}) && _float_tree(T) !== nothing
+@generated _has_float_fields(x) = _struct_with_floats(eltype(x))
+
+# `f` with `Dual`s for the numbers in its arguments, as in `dual_function`, or in the fields of the `i`-th
+# of `(f, args...)`. With `all`, the other floating-point numbers are `Dual`s with zero partials, as the
+# fields of a struct may need to be of one type.
+_struct_dual_function(f::F, ::Nothing) where {F} = function (args::Vararg{Any,N}) where {N}
+  ds = dualize(args...)
+  n = _npartials(ds)
+  return _dual_call(_zero_duals(f, n), map((x, d) -> x isa Number ? d : _zero_duals(x, n), args, ds)...)
+end
+_struct_dual_function(f::F, ::Val{i}, ::Val{all}) where {F, i, all} = function (args::Vararg{Any,N}) where {N}
+  fargs = (f, args...)
+  d = _dualize_fields(fargs[i])
+  n = all ? _npartials(d) : nothing
+  return _dual_call(ntuple(j -> j == i ? d : _zero_duals(fargs[j], n), Val(N + 1))...)
+end
+
+# The first of these functions that works for a broadcast over `args`, if any.
+_first_dualizable(args, f, g) = isconcretetype(Broadcast.combine_eltypes(f, args)) ? f : g
+
+# The cotangents of the `leaves`, given that of the output `o1`. (`map` isn't inferred for 32 or more.)
+@generated _leaf_cotangents(ȳ1, o1, leaves::NTuple{N,Any}) where {N} =
+  Expr(:tuple, (:(ProjectTo(leaves[$i])(_field_partial(ȳ1, o1, leaves[$i], $i, N))) for i in 1:N)...)
+
+# The cotangent of the `i`-th of `(f, args...)`, `f` or an argument whose elements are structs, through
+# `Dual`s in its fields only, so that their partials and those of the arguments never mix.
+function _dual_fields_grad(::Val{i}, ȳ, f, args...) where {i}
+  x = (f, args...)[i]
+  X = i == 1 ? typeof(f) : eltype(x)
+  X isa Union && return _warn_lost_dual_leaves(f, X, ("x",), true)
+  df = _first_dualizable(args, _struct_dual_function(f, Val(i), Val(false)), _struct_dual_function(f, Val(i), Val(true)))
+  T = Broadcast.combine_eltypes(df, args)
+  failed = !isconcretetype(T)
+  lost = _lost_dual_leaves(X, Val(failed), Val(i == 1 ? :f : :x))
+  isempty(lost) || _warn_lost_dual_leaves(f, X, lost, failed)
+  (failed || !_has_dual(T)) && return nothing
+  leaves(ȳ1, xs...) = _leaf_cotangents(ȳ1, df(xs...), _dual_leaf_values((f, xs...)[i]))
+  ds() = _contract_broadcast(leaves, f, ȳ, args...)
+  i == 1 && return _dual_leaves_tangent(X, _sum_leaves(ds(), :))
+  return lazy_cotangent(x, ȳ, () -> _unbroadcast_leaves(x, ds()))
+end
+
+# Like `unbroadcast`, from a lazy broadcast `ds` of the cotangents of the leaves of `x`'s elements.
+_unbroadcast_leaves(x::AbstractArray, ds) = _unbroadcast_leaves(eltype(x), axes(x), ds)
+_unbroadcast_leaves(x::Tuple, ds) = Tuple(Array(_unbroadcast_leaves(eltype(x), axes(x), ds)))
+_unbroadcast_leaves(x::Number, ds) = _dual_leaves_tangent(typeof(x), _sum_leaves(ds, :))
+_unbroadcast_leaves(x::Tuple{Any}, ds) = (_dual_leaves_tangent(eltype(x), _sum_leaves(ds, :)),)
+_unbroadcast_leaves(x::Base.RefValue, ds) = (x = _dual_leaves_tangent(eltype(x), _sum_leaves(ds, :)),)
+function _unbroadcast_leaves(::Type{E}, axs, ds) where {E}
+  dims = Tuple(d for d in 1:ndims(ds) if d > length(axs) || length(axs[d]) == 1)
+  prod(length, axs; init = 1) == length(ds) || (ds = _sum_leaves(ds, dims))
+  return reshape(Base.broadcast_preserving_zero_d(d -> _dual_leaves_tangent(E, d), ds), axs)
+end
+
+# The sum of tuples of numbers.
+function _sum_leaves(ds, dims)
+  bc = Broadcast.instantiate(ds)
+  # faster, as `+` is known to commute
+  dims isa Colon && _bc_eltype(bc) <: Tuple{Any} &&
+    return (sum(Broadcast.instantiate(Broadcast.broadcasted(first, bc))),)
+  return mapreduce(identity, _add_leaves, bc; dims, init = _zero_leaves(_bc_eltype(bc)))
+end
+_add_leaves(a::NTuple{N,Any}, b::NTuple{N,Any}) where {N} = ntuple(i -> a[i] + b[i], Val(N))
+_bc_eltype(bc::Broadcasted) = Broadcast.combine_eltypes(bc.f, bc.args)
+@generated _zero_leaves(::Type{T}) where {T} = Expr(:tuple, (:(zero($S)) for S in fieldtypes(T))...)
+
+# As the field of a closure, a type is not `isbits`, so `dual_function(T)` can't run on a GPU (#1528).
+struct Constructor{T} <: Function end
+(::Constructor{T})(args...) where {T} = T(args...)
+@inline broadcast_forward(::Type{T}, args::Vararg{Any,N}) where {T,N} = broadcast_forward(Constructor{T}(), args...)
 
 @inline function broadcast_forward(f, args::Vararg{Any,N}) where N
   y, back = _broadcast_forward_args(f, args...)
-  fd = _dualize_fields(f)
-  fd === nothing && return y, back
+  _dualize_fields(f) === nothing && !any(_has_float_fields, args) && return y, back
   function bc_fwd_back_fields(ȳ)
     dargs = back(ȳ)
     dxs = dargs === nothing ? map(_ -> nothing, args) : Base.tail(Base.tail(dargs))
-    (nothing, _dual_fields_grad(f, fd, ȳ, args...), dxs...)
+    dxs = map(args, dxs, ntuple(i -> Val(i + 1), Val(N))) do x, dx, i
+      _has_float_fields(x) ? _dual_fields_grad(i, ȳ, f, args...) : dx
+    end
+    df = _dualize_fields(f) === nothing ? nothing : _dual_fields_grad(Val(1), ȳ, f, args...)
+    (nothing, df, dxs...)
   end
   return y, bc_fwd_back_fields
 end
 
 @inline function _broadcast_forward_args(f, args::Vararg{Any,N}) where N
+  T = Broadcast.combine_eltypes(f, args)
+  if !(T <: Union{Real, Complex}) || Broadcast.combine_eltypes(dual_function(f), args) === Union{}
+    return _is_discrete(T) ? (f.(args...), _ -> nothing) : _broadcast_forward_recompute_any(f, args...)
+  end
   complex_input = any(a -> eltype(a) <: Complex, args)
   nested = isderiving()
   if _recompute_duals(args) && (!complex_input || nested)
@@ -729,38 +889,19 @@ end
     if isconcretetype(T)
       !complex_input && T <: Dual{BroadcastTag} && return _broadcast_forward_recompute(f, args...)
       nested && T <: Union{Dual{BroadcastTag}, Complex{<:Dual{BroadcastTag}}} &&
-        return _broadcast_forward_recompute_complex(f, args...)
+        return _broadcast_forward_recompute_any(f, args...)
     end
   end
   out = dual_function(f).(args...)
   T = eltype(out)
   if T <: Union{Dual{BroadcastTag}, Complex{<:Dual{BroadcastTag}}}
     return complex_input ? _broadcast_forward_complex(T, out, args...) : _broadcast_forward(T, out, args...)
-  elseif _has_dual(T)
-    # The output element is a `Tuple` (possibly nested) of `Dual`s, as produced by
-    # e.g. `broadcast(tuple, x, y)`. Strip the `Dual`s from the returned value and
-    # contract the partials in the pullback, rather than leaking `Dual`s to the
-    # caller and returning a `nothing` gradient. See FluxML/Zygote.jl#1424.
-    return _broadcast_forward_tuple(out, args...)
   else
     return (out, _ -> nothing)
   end
 end
 
 # The pullbacks below `map` over the arguments, as `args[i]` is only inferred if these are of one type (#1825).
-
-# Real input, `Tuple`-of-`Dual` output (e.g. `broadcast(tuple, x, y)`).
-@inline function _broadcast_forward_tuple(out, args::Vararg{Any, N}) where {N}
-  valN = Val(N)
-  y = broadcast(_strip_dual, out)
-  function bc_fwd_back(ȳ)
-    dargs = map(args, ntuple(identity, valN)) do x, i
-      lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((ȳ1, o1) -> _dual_partial(ȳ1, o1, i), ȳ, out)))
-    end
-    (nothing, nothing, dargs...) # nothings for broadcasted & f
-  end
-  return y, bc_fwd_back
-end
 
 # Real input and real output pullback
 @inline function _broadcast_forward(::Type{<:Dual}, out, args::Vararg{Any, N}) where {N}
@@ -788,7 +929,10 @@ end
     return y, bc_fwd_back
   end
 
-_dual_inert(x) = !(eltype(x) <: Real) || eltype(x) <: Bool
+# Whether the elements of `x` have no partial, as they aren't numbers, or are `Bool`s.
+_dual_inert(x) = _dual_inert_eltype(eltype(x))
+_dual_inert_eltype(T) =
+  T isa Union ? _dual_inert_eltype(T.a) && _dual_inert_eltype(T.b) : !(T <: Number) || T <: Bool
 
 # Real input and output, computing `f` on plain values and the `Dual`s again in the pullback,
 # rather than keeping the (N+1)× larger `Dual` array from the forward pass.
@@ -838,20 +982,25 @@ function _arg_partials(ps, ::Val{Lnd}, df, ȳ, args, i) where {Lnd}
   return selectdim(unthunk(ps), nd + 1, j)
 end
 
-# Keep the broadcast's Duals inside the scalar function so that nested AD can
-# differentiate the whole partial computation in one broadcast (#1827).
-@inline function _broadcast_forward_recompute_complex(f, args::Vararg{Any,N}) where {N}
+# For any output, as a struct with numbers in its fields, or a `Tuple` as in `broadcast(tuple, x, y)`
+# (#1424). Keep the broadcast's Duals inside the scalar function so that nested AD can differentiate
+# the whole partial computation in one broadcast (#1827).
+@inline function _broadcast_forward_recompute_any(f, args::Vararg{Any,N}) where {N}
   y = broadcast(f, args...)
-  df = dual_function(f)
+  df = _first_dualizable(args, dual_function(f), _struct_dual_function(f, nothing))
   function bc_fwd_back(ȳ)
+    T = Broadcast.combine_eltypes(df, args)
+    T === Union{} && _throw_not_dualizable(f, args...)
+    isconcretetype(T) && !_has_dual(T) && return nothing
     dargs = map(args, ntuple(identity, Val(N))) do x, i
+      _dual_inert(x) && return nothing
       complex_input = Val(eltype(x) <: Complex)
       function scalar_partial(ȳ1, xs...)
         o = df(xs...)
         re = _dual_partial(ȳ1, o, i)
         return complex_input isa Val{true} ? Complex(re, _dual_partial(ȳ1, o, N + i)) : re
       end
-      lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast(scalar_partial, ȳ, args...)))
+      lazy_cotangent(x, ȳ, () -> unbroadcast(x, materialize(_contract_broadcast(scalar_partial, f, ȳ, args...))))
     end
     return (nothing, nothing, dargs...)
   end
@@ -1005,15 +1154,15 @@ using GPUArraysCore  # replaces @require CUDA block, weird indenting to preserve
     g = reverse(last.(h); dims=d)  # the cotangent of y, through all later steps
     Δxs = similar(g)
     rest(Δxs) .= last.(∂rest) .* rest(g)
-    fd = _dualize_fields(op)
-    Δop = fd === nothing ? nothing : _dual_fields_grad(op, fd, rest(g), prev(y), rest(xs))
+    has_fields = _dualize_fields(op) !== nothing
+    Δop = has_fields ? _dual_fields_grad(Val(1), rest(g), op, prev(y), rest(xs)) : nothing
     if isempty(kw)  # y[1] = xs[1]
       head(Δxs) .= head(g)
       return Δop, Δxs, nothing
     end
     ∂head = broadcast(b -> _partials2(df(kw.init, b)), head(xs))
     head(Δxs) .= last.(∂head) .* head(g)
-    fd === nothing || (Δop = accum(Δop, _dual_fields_grad(op, fd, head(g), kw.init, head(xs))))
+    has_fields && (Δop = accum(Δop, _dual_fields_grad(Val(1), head(g), op, kw.init, head(xs))))
     return Δop, Δxs, (init = sum(first.(∂head) .* head(g)),)
   end
 
