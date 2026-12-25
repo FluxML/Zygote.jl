@@ -2,11 +2,11 @@ module ZygoteCUDAExt
 
 using CUDA: CUDA, CuArray
 @static if isdefined(CUDA, :cuSPARSE)
-    using CUDA.cuSPARSE: CuSparseMatrixCSC
+    using CUDA.cuSPARSE: CuSparseMatrix, CuSparseMatrixCSC
 else
-    using CUDA.CUSPARSE: CuSparseMatrixCSC
+    using CUDA.CUSPARSE: CuSparseMatrix, CuSparseMatrixCSC
 end
-using ChainRulesCore: ChainRulesCore, ProjectTo, project_type
+using ChainRulesCore: ChainRulesCore, NoTangent, ProjectTo, @non_differentiable, project_type, unthunk
 import Random, Zygote
 
 function Zygote._checkpoint_cuda_rng_state(::Val{:CUDA})
@@ -31,6 +31,24 @@ end
 function Random.rand!(rng::CUDA.RNG, A::CuArray{D}) where {D<:Zygote.FwdRevDual}
     return Random.rand!(rng, A, Random.SamplerType{D}())
 end
+
+# The sizes have no gradient, as on the CPU. Nor do keywords, such as the `mean` of `randn`.
+@non_differentiable CUDA.ones(::Any...)
+@non_differentiable CUDA.zeros(::Any...)
+@non_differentiable CUDA.rand(::Any...)
+@non_differentiable CUDA.randn(::Any...)
+@non_differentiable CUDA.rand_logn(::Any...)
+@non_differentiable CUDA.rand_poisson(::Any...)
+@non_differentiable CUDA.seed!(::Any...)
+
+function ChainRulesCore.rrule(::typeof(CUDA.fill), x, dims...)
+    project = ProjectTo(x)
+    fill_pullback(ȳ) = (NoTangent(), project(sum(unthunk(ȳ))), map(_ -> NoTangent(), dims)...)
+    return CUDA.fill(x, dims...), fill_pullback
+end
+
+# These aren't `AnyGPUArray`s.
+Zygote._source_cotangent(::CuSparseMatrix, Δ) = Δ
 
 # NNlib has atomics for 16-bit floats too.
 Zygote.has_atomic_add(::CuArray{<:AbstractFloat}) = true

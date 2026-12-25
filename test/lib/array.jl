@@ -1,4 +1,6 @@
 using SparseArrays: sparse
+using JLArrays: JLArray
+using FillArrays: Fill
 # issue 897
 
 test_rrule(ZygoteRuleConfig(), x->sum(sin, Diagonal(x)), ones(2); rrule_f=rrule_via_ad, check_inferred=false)
@@ -339,4 +341,22 @@ end
     g = gradient((s, x) -> sum(searchsortedlast.(eachcol(s), x)), s, x)
     @test g[1] === nothing || all(iszero, g[1])
     @test g[2] === nothing || all(iszero, g[2])
+end
+
+@testset "constructors of GPU arrays (#795)" begin
+    v = Float32[1, 2, 3]
+    w = JLArray(v)
+    @test Array(gradient(w -> sum(w .* JLArray(v .> 1)), w)[1]) == [0, 1, 1]
+    @test gradient(b -> sum(JLArray{Float32}(b)), v .> 1) == (nothing,)
+    # The cotangent returns to the host for any array of the host, and else stays on the device
+    @testset "$(nameof(typeof(x)))" for x in (view(v, 1:2), v', 1f0:3f0, Fill(2f0, 3))
+        y, back = _pullback(JLArray, x)
+        @test y isa JLArray
+        @test back(y) isa Tuple{Nothing, Array} && back(y)[2] == x
+    end
+    @testset "$(nameof(typeof(x)))" for x in (w, w')
+        y, back = _pullback(JLArray{Float64}, x)
+        @test back(y) == (nothing, y) && back(y)[2] isa JLArray
+    end
+    @test gradient((v, n) -> sum(v) * length(JLArray{Float32}(undef, n, 2)), v, 3) == ([6, 6, 6], nothing)
 end

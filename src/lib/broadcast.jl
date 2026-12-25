@@ -924,8 +924,15 @@ using GPUArraysCore  # replaces @require CUDA block, weird indenting to preserve
   # GPU broadcasts are bound by memory traffic, not arithmetic (#1696).
   _recompute_duals(args) = any(a -> a isa AnyGPUArray, args)
 
-  @adjoint (::Type{T})(xs::Array) where {T <: AbstractGPUArray} =
-    T(xs), Δ -> (convert(Array, Δ), )
+  @adjoint (::Type{T})(xs::AbstractArray) where {T <: AbstractGPUArray} =
+    T(xs), Δ -> (_source_cotangent(xs, Δ), )
+
+  # Back to where `xs` is: the host, unless `T` only changes the type of a GPU array.
+  _source_cotangent(xs, Δ) = convert(Array, Δ)
+  _source_cotangent(xs::AnyGPUArray, Δ) = Δ
+
+  @adjoint (::Type{T})(::UndefInitializer, dims...) where {T <: AbstractGPUArray} =
+    T(undef, dims...), _ -> nothing
 
   # `Array`/`collect` move a GPU array to the host; their pullback must move the
   # cotangent back to the device. Otherwise it stays a CPU array and a later
