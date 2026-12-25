@@ -249,7 +249,8 @@ Replaces the `Ref`s of mutable objects in a gradient by their content, at the en
 unref(dx) = dx
 unref(r::Base.RefValue) = with_content(unref, r)
 @generated unref(dx::Union{Tuple,NamedTuple,AbstractArray}) = _holds_ref(dx) ? :(map(unref, dx)) : :dx
-unref(d::Dict{Any,Any}) = Dict{Any,Any}(k => unref(v) for (k, v) in d)
+@generated unref(d::Dict) = _holds_ref(valtype(d)) ? :(_unref_dict(d)) : :d
+_unref_dict(d::Dict{K}) where {K} = Dict{K,Any}(k => unref(v) for (k, v) in d)
 unref(d::IdDict) = IdDict([k => unref(v) for (k, v) in d])
 
 """

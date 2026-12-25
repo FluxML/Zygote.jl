@@ -581,6 +581,7 @@ end
   @test gradient(v -> f(ImmA(v.a[1])), ImmA([MutX(3.0)])) == ((a = [(x = 13.0,)],),)
   d = gradient(v -> f(ImmA(v.a[:k])), ImmA(Dict(:k => MutX(3.0))))[1].a
   @test d == Dict(:k => (x = 13.0,))
+  @test gradient(d -> sum([v.x^2 for (k, v) in d]), Dict(:k => MutX(3.0))) == (Dict(:k => (x = 6.0,)),)
   @test pullback(f, ImmA(MutX(3.0)))[2](1.0) == g
 
   # Every occurrence of an object has its whole gradient
