@@ -404,6 +404,11 @@ to `x` is `nothing`.
 `v` must match the structure of `x`, and `f` must accept `ForwardDiff.Dual` numbers
 in place of those in `x`.
 
+Zygote differentiates it with respect to `x`, `v`, and what `f` closes over, from one sweep
+of the gradient of `f` at doubly nested `ForwardDiff.Dual` numbers. `f` runs again in the
+backward pass, replaying draws from the default RNGs as [`vjp`](@ref Zygote.vjp) does.
+Within implicit `Params`, `hvp` cannot be differentiated.
+
 See also [`hessian`](@ref Zygote.hessian).
 
 ```jldoctest; setup=:(using Zygote)
@@ -418,6 +423,36 @@ function hvp(f, x, v)
   xd = _dualize(T, x, v)
   return _fwdrev_partial(T, nothing, only(gradient(f, xd)))
 end
+
+# For a cotangent `w` of `H * v`, one sweep of the gradient of `f` at `x + ε v + δ w` gives
+# `H * w` for `v`, being symmetric, from its partial along `δ`, and the derivative of
+# `w' * H * v` for `x` and `f` from its mixed partial along `ε` and `δ` (#1794).
+function _pullback(cx::Context{false}, ::typeof(hvp), f, x, v)
+  rng_state = _checkpoint_rng_state()
+  function hvp_pullback(Δ)
+    w = unthunk_tangent(Δ)
+    w === nothing && return nothing
+    return _with_checkpoint_rng(rng_state) do
+      T = _fwdrev_tag(f, x, v)
+      xd = _dualize(T, x, v)
+      S = _fwdrev_tag(f, xd, w)
+      icx = Context()
+      y, back = _pullback(icx, f, _dualize(S, xd, w))
+      ∂f, ∂x = something(back(sensitivity(y)), (nothing, nothing))
+      mut = FwdRevMutables(FwdRevMutables(cx), icx)
+      g = d -> _fwdrev_partial1(T, _fwdrev_partial1(S, d))
+      ∂ = (nothing, _fwdrev_map(g, mut, f, ∂f), _fwdrev_map(g, mut, x, ∂x),
+           _fwdrev_map(d -> _fwdrev_value1(T, _fwdrev_partial1(S, d)), nothing, nothing, ∂x))
+      _fwdrev_commit!(mut)
+      ∂
+    end
+  end
+  return hvp(f, x, v), hvp_pullback
+end
+
+# The sweep would miss the gradients of `Params` that `f` uses
+_pullback(::Context{true}, ::typeof(hvp), f, x, v) =
+  error("`Zygote.hvp` cannot be differentiated within implicit `Params`, use explicit gradients instead")
 
 ## `ForwardDiff.jacobian` and `ForwardDiff.hessian` of a closure, differentiated by forward over reverse
 
