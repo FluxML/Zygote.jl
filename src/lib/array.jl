@@ -28,9 +28,9 @@ end
 end
 
 @adjoint function collect(d::Dict)
-  _keys = collect(keys(d))
-  collect_dict_pullback(Δ) = (reconstruct_if_dict(Δ, _keys),)
-  collect(d), collect_dict_pullback
+  ps = collect(d)
+  collect_dict_pullback(Δ) = (_accum_pairs(__context__, d, ps, Δ),)
+  ps, collect_dict_pullback
 end
 
 # Array Constructors
@@ -367,7 +367,7 @@ end
 
 function _pullback(cx::AContext, ::typeof(collect), g::Base.Generator)
   _has_generator(g.iter) && return _pullback(cx, _collect_generators, g)
-  giter, restore = _mappable(g.iter)
+  giter, restore = _mappable(cx, g.iter)
   y, map_pullback = ∇map(cx, g.f, giter)
 
   collect_pullback(::Nothing) = nothing
@@ -381,22 +381,21 @@ end
 
 # Collects what `map` is not defined for, or does not map to an array of (value, pullback) pairs.
 # The second output gives the cotangent of `x` from that of the array.
-_mappable(x) = x, identity
-_mappable(x::Union{LinearAlgebra.AdjOrTransAbsVec,SparseArrays.AbstractSparseArray}) =
+_mappable(cx, x) = x, identity
+_mappable(cx, x::Union{LinearAlgebra.AdjOrTransAbsVec,SparseArrays.AbstractSparseArray}) =
   collect(x), dx -> dx isa AbstractArray{Nothing} ? nothing : _project(x, _iter_cotangent(x, dx))
-_mappable(x::Number) = collect(x), only
-_mappable(x::Base.KeySet) = collect(x), Returns(nothing)  # like `reconstruct_if_dict`, no gradient for keys
-function _mappable(x::Base.ValueIterator)
-  _, restore = _mappable(x.dict)
+_mappable(cx, x::Number) = collect(x), only
+_mappable(cx, x::Base.KeySet) = collect(x), Returns(nothing)  # we don't compute gradients with respect to keys
+function _mappable(cx, x::Base.ValueIterator)
+  _, restore = _mappable(cx, x.dict)
   return collect(x), dx -> (dict = restore(map(d -> (first = nothing, second = d), dx)),)
 end
-_mappable(x::Union{AbstractSet,AbstractString}) = collect(x), dx -> dx isa AbstractArray{Nothing} ? nothing : dx
-function _mappable(x::AbstractDict)
+_mappable(cx, x::Union{AbstractSet,AbstractString}) = collect(x), dx -> dx isa AbstractArray{Nothing} ? nothing : dx
+function _mappable(cx, x::AbstractDict)
   ps = collect(x)
-  _keys = map(first, ps)
-  return ps, dx -> reconstruct_if_dict(dx, _keys)
+  return ps, dx -> _accum_pairs(cx, x, ps, dx)
 end
-function _mappable(x::Base.Pairs)
+function _mappable(cx, x::Base.Pairs)
   data = getfield(x, :data)
   function restore(dx)
     dx isa AbstractArray{Nothing} && return nothing
@@ -404,14 +403,6 @@ function _mappable(x::Base.Pairs)
     return (data = _restore(_iter_cotangent(data, dvals), _tryaxes(data)), itr = nothing)
   end
   return collect(x), restore
-end
-
-function reconstruct_if_dict(x̄, _keys)
-  @assert x̄ isa AbstractVector{<:Union{Nothing, NamedTuple{(:first,:second)}}}
-  # we don't compute gradients with respect to keys
-  # @assert all(x -> x === nothing || x[1] == 0 || x[1] === nothing, x̄)
-  d̄ = Dict(k => isnothing(x) ? nothing : x[2] for (x, k) in zip(x̄, _keys))
-  return d̄
 end
 
 # Iterators
@@ -429,8 +420,13 @@ end
 
 function _pullback(cx::AContext, ::Type{<:Iterators.Filter}, f, x)
   _has_generator(x) && return _pullback(cx, (f, x) -> filter(f, _collect_generators(x)), f, x)
-  res, back = _pullback(cx, filter, f, collect(x))
-  return res, back ∘ unthunk_tangent
+  xs, restore = _mappable(cx, x)
+  res, back = _pullback(cx, filter, f, collect(xs))
+  function filter_pullback(Δ)
+    dxs = back(unthunk_tangent(Δ))
+    return dxs === nothing ? nothing : (dxs[1], dxs[2], restore(_unthunk(dxs[3])))
+  end
+  return res, filter_pullback
 end
 
 _ndims(::Base.HasShape{d}) where {d} = d

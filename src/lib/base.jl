@@ -64,7 +64,7 @@ end
   end
 end
 
-@adjoint function getindex(d::AbstractDict, k)
+@_adjoint_keepthunks function getindex(d::AbstractDict, k)
   val = d[k]
   function dict_getindex_pullback(Δ)
     accum_param(__context__, val, Δ) === nothing && return
@@ -78,7 +78,7 @@ end
 # `get(d, k, default)`: routes the gradient back into the dict when the key is
 # present, and into `default` otherwise. Without this rule Zygote would try to
 # differentiate `Base.get`'s implementation, which reaches into `Dict` internals.
-@adjoint function get(d::AbstractDict, k, default)
+@_adjoint_keepthunks function get(d::AbstractDict, k, default)
   if haskey(d, k)
     val = d[k]
     return val, function (Δ)
@@ -95,7 +95,7 @@ end
 # `get(default, d, k)` (the do-block form): like above, but `default` is a
 # callable that is only evaluated -- and only differentiated through -- when the
 # key is missing. See https://github.com/FluxML/Zygote.jl/issues/1610
-@adjoint function get(default::Base.Callable, d::AbstractDict, k)
+@_adjoint_keepthunks function get(default::Base.Callable, d::AbstractDict, k)
   if haskey(d, k)
     val = d[k]
     return val, function (Δ)
@@ -116,6 +116,21 @@ end
     delete!(grad_mut(__context__, d), k)
     (nothing, Δ, nothing)
   end
+end
+
+# Adds the cotangents `dps` of the `collect`ed pairs `ps` of `d` to that of `d`, as `getindex` does.
+function _accum_pairs(cx, d::AbstractDict, ps, dps)
+  all(isnothing, dps) && return nothing
+  return _accum_pairs!(grad_mut(cx, d), cx, ps, dps)
+end
+function _accum_pairs!(grad, cx, ps, dps)
+  for i in eachindex(ps, dps)
+    dps[i] === nothing && continue
+    (k, v), (_, dv) = ps[i], dps[i]
+    accum_param(cx, v, dv) === nothing && continue
+    grad[k] = accum(get(grad, k, nothing), dv)
+  end
+  return grad
 end
 
 # This rule behaves much like the getindex adjoint,

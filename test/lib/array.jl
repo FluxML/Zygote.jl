@@ -131,11 +131,9 @@ end
         k = 2
         i = findfirst(p -> p[1] == k, collect(d))
         g = gradient(d -> collect(d)[i][2], d)[1]
-        @test g isa Dict{Int64, <:Union{Nothing, Int64}}
-        @test g[k] == 1
+        @test g == Dict(k => 1)
 
         g = gradient(d -> sum(v^2 for (_,v) in collect(d)), d)[1]
-        @test g isa Dict{Int,Int}
         @test g == Dict(1 => 10, 2 => 12)
     end
 
@@ -259,7 +257,6 @@ end
 @testset "dictionary comprehension" begin
     d = Dict(1 => 5, 2 => 6)
     g = gradient(d -> sum([v^2 for (_,v) in d]), d)[1]
-    @test g isa Dict{Int, Float64}
     @test g == Dict(1 => 10.0, 2 => 12.0)
 
     w = randn(5)

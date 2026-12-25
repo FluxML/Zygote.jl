@@ -439,6 +439,10 @@ end
 
   grads = @test_deprecated gradient(() -> sumvals(d_arr), ps)
   @test (grads[d_arr[:a]], grads[d_arr[:b]], grads[d_arr["c"]]) == ([1], [1], [1])
+
+  # https://github.com/FluxML/Zygote.jl/issues/1421
+  grads = @test_deprecated gradient(() -> sum(map(sum, values(d_arr))) + sum(d_arr[:b]), ps)
+  @test (grads[d_arr[:a]], grads[d_arr[:b]], grads[d_arr["c"]]) == ([1], [2], [1])
 end
 
 @testset "implicit params: Grads holds unthunked gradients (#1721)" begin
