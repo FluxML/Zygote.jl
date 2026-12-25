@@ -92,6 +92,8 @@ function with_content(f, x::ByRef)
   return y
 end
 
+const Container = Union{Tuple,NamedTuple,AbstractArray}
+
 function _holds_ref(T::Type)
   T <: Union{Nothing,Number,AbstractThunk,AbstractArray{<:Number}} && return false
   T <: AbstractArray && return _holds_ref(eltype(T))
@@ -106,30 +108,50 @@ Replaces the `Ref`s of mutable objects in a gradient by their content, at the en
 """
 unref(dx) = dx
 unref(r::Union{RefValue,ByRef}) = with_content(unref, r)
-@generated unref(dx::Union{Tuple,NamedTuple,AbstractArray}) = _holds_ref(dx) ? :(map(unref, dx)) : :dx
+@generated unref(dx::Container) = _holds_ref(dx) ? :(map(unref, dx)) : :dx
 @generated unref(d::Dict) = _holds_ref(valtype(d)) ? :(_unref_dict(d)) : :d
 _unref_dict(d::Dict{K}) where {K} = Dict{K,Any}(k => unref(v) for (k, v) in d)
 unref(d::IdDict) = IdDict([k => unref(v) for (k, v) in d])
 
 """
-    replace_cotangent(x̄, dx)
+    replace_cotangent(cx, x, x̄, dx)
 
-`dx`, a cotangent that takes the place of `x̄`, with the content of any `Ref`s that `x̄` holds
-replaced, as the pullbacks of the objects they are for read them there.
+The cotangent of `x`, after a function that returned `x` turned its cotangent `x̄` into `dx`.
+The `Ref`s of `x` and of the objects in it are set to it, as the pullbacks of these objects read
+them there. Other `Ref`s in `x̄` are for other objects, such as copies of `x`, and don't change.
 """
-replace_cotangent(x̄, dx) = dx
-function replace_cotangent(x̄::ByRef, dx::Union{Nothing,NamedTuple})
-  zero = map(Returns(nothing), x̄[])
-  refs = unique(getindex, _refs(x̄))
-  foreach(r -> r[][] = zero, refs)
-  first(refs)[][] = merge(zero, something(dx, (;)))
-  return ByRef(refs, nothing)
+@generated replace_cotangent(cx, x, x̄, dx) = _holds_ref(x̄) ? :(_replace_cotangent(cx, x, x̄, dx)) : :dx
+
+_replace_cotangent(cx, x, x̄, dx) = dx
+function _replace_cotangent(cx, x, x̄::Union{RefValue{Any},ByRef}, dx::Union{Nothing,NamedTuple})
+  x̄[] === nothing && return x̄  # the object refers to itself
+  dx = with_content(content -> replace_cotangent(cx, x, content, dx), x̄)
+  ref = haskey(cache(cx), x) ? cache(cx)[x] : nothing
+  _refers_to(x̄, ref) || return dx
+  ref[] = merge(map(Returns(nothing), ref[]), something(dx, (;)))
+  return ref
 end
-replace_cotangent(x̄::Tuple, dx::Tuple) = length(x̄) == length(dx) ? map(replace_cotangent, x̄, dx) : dx
-replace_cotangent(x̄::NamedTuple{K}, dx::NamedTuple{K}) where {K} = map(replace_cotangent, x̄, dx)
-replace_cotangent(x̄::AbstractArray{<:Number}, dx::AbstractArray) = dx
-replace_cotangent(x̄::AbstractArray, dx::AbstractArray) =
-  axes(x̄) == axes(dx) ? map(replace_cotangent, x̄, dx) : dx
+function _replace_cotangent(cx, x, x̄::Container, dx::Union{Nothing,Container})
+  dx === nothing || _is_like(x̄, dx) || return dx
+  dxs = map((x, x̄, dx) -> replace_cotangent(cx, x, x̄, dx), _children(x, x̄), x̄, _children(dx, x̄))
+  dx === nothing && return nothing
+  return dx isa NamedTuple ? merge(dx, dxs) : dxs
+end
+
+_refers_to(x̄::RefValue, ref) = x̄ === ref
+_refers_to(x̄::ByRef, ref) = any(r -> r[] === ref, _refs(x̄))
+
+_is_like(x̄, dx) = false
+_is_like(x̄::NamedTuple, dx::NamedTuple) = true
+_is_like(x̄::Tuple, dx::Tuple) = length(x̄) == length(dx)
+_is_like(x̄::AbstractArray, dx::AbstractArray) = axes(x̄) == axes(dx)
+
+_children(x, ::NamedTuple{K}) where {K} = NamedTuple{K}(map(k -> _child(x, k), K))
+_children(x, x̄::Tuple) = ntuple(i -> _child(x, i), length(x̄))
+_children(x, x̄::AbstractArray) = map(i -> _child(x, i), CartesianIndices(x̄))
+_child(x, k) = isdefined(x, k) ? getfield(x, k) : nothing
+_child(x::AbstractArray, i::CartesianIndex) = checkbounds(Bool, x, i) ? x[i] : nothing
+_child(x, ::CartesianIndex) = nothing
 
 # ChainRules gets a `Tangent` with the fields of the object, whose type is not known here,
 # and the `ByRef` in a last one.

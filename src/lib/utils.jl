@@ -17,7 +17,7 @@ Gradient hooks. Allows you to apply an arbitrary function to the gradient for
 """
 hook(f, x) = x
 
-@adjoint! hook(f, x) = x, x̄ -> (nothing, replace_cotangent(x̄, f(unref(x̄))))
+@adjoint! hook(f, x) = x, x̄ -> (nothing, replace_cotangent(__context__, x, x̄, f(unref(x̄))))
 
 """
     @showgrad(x) -> x

@@ -608,6 +608,9 @@ end
   @test gradient(v -> deepcopy(v).a.x^2 + v.a.x, ImmA(MutX(3.0))) == ((a = (x = 7.0,),),)
   @test gradient(x -> Zygote.hook(identity, MutX(x)).x^2, 3.0) == (6.0,)
   @test gradient(x -> Zygote.hook(identity, ImmA([MutX(x)])).a[1].x^2, 3.0) == (6.0,)
+  @test gradient(x -> Zygote.hook(identity, MutX(ImmA(MutX(x)))).x.a.x^2, 3.0) == (6.0,)
+  @test gradient(x -> Zygote.hook(d -> (x = 2d.x,), MutX(x)).x^2, 3.0) == (12.0,)
+  @test gradient(x -> Zygote.hook(Returns(nothing), ImmA(MutX(x))).a.x^2 + x, 3.0) == (1.0,)
 
   # A pullback with its own context, as in the docs
   recompute(f, x) = f(x)
@@ -639,7 +642,7 @@ end
   @test dx(Δ -> sum(merge((; Δ..., y = 0.0), (z = 1.0,)))) == 7.0
   @test dx(Δ -> Δ === nothing ? 0.0 : Zygote.accum(Δ, (x = 1.0, y = nothing)).x) == 7.0
   @test dx(Δ -> Δ == (x = 6.0, y = 1.0) ? 1.0 : 0.0) == 1.0
-  # ... and like a `Ref` of one, as before 0.7.7
+  # ... and like a `Ref` of one, as before 0.7.6
   @test dx(Δ -> Δ isa Ref ? Δ[].x : 0.0) == 6.0
 
   nested(x) = (a = [MutXY(x, MutXY(x, x))],)

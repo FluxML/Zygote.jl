@@ -136,7 +136,6 @@ tailmemaybe(x::Tuple) = unthunk_tangent(Base.tail(x))
 # A `Ref` is unthunked into a `ByRef`, whose uses add to the cotangent of the `Ref` in the context.
 _unthunk_cotangent(x, x̄) = x̄
 _unthunk_cotangent(::RefValue, x̄) = nothing
-const Container = Union{Tuple,NamedTuple,AbstractArray}
 @generated _unthunk_cotangent(x::Container, x̄::Container) =
   _holds_ref(x) ? :(map(_unthunk_cotangent, x, x̄)) : :x̄
 

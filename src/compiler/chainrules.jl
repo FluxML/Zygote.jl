@@ -250,35 +250,37 @@ The pullback is appropriately wrapped up to follow Zygote conventions.
 """
 @inline function chain_rrule(config, f, args...)
   y, back = rrule(config, f, args...)
-  return y, zback(back, args, y)
+  return y, zback(back, args, y, config)
 end
 
 zback(back, args) = ZBack(back)
 # Functions, types and `Val`s for e.g. `literal_pow(^, x, Val(2))` and `convert(T, x)`.
 zback(back, ::Tuple{Vararg{Union{Number,Function,Type,Val}}}) = ScalarZBack(ZBack(back))
-zback(back, args, y) =
-  _is_mutable_struct(y) ? AliasZBack(zback(back, args), map(x -> x === y, args)) : zback(back, args)
+zback(back, args, y, config) =
+  _is_mutable_struct(y) ? AliasZBack(zback(back, args), map(x -> x === y, args), y, config.context) : zback(back, args)
 
 @generated _is_mutable_struct(::T) where {T} =
   ismutabletype(T) && !(T <: Union{Number,AbstractArray,AbstractDict,AbstractString,Symbol,Type,Module})
 
 """
-  AliasZBack(back, alias) <: Function
+  AliasZBack(back, alias, y, cx) <: Function
 
-The pullback of a rule that returns a mutable object, which is the `i`-th argument if `alias[i]`.
+The pullback of a rule that returns a mutable object `y`, which is the `i`-th argument if `alias[i]`.
 What the rule gives for that argument then takes the place of the cotangent it got, as both are
 for the same object.
 """
-struct AliasZBack{B,N} <: Function
+struct AliasZBack{B,N,Y,C} <: Function
   back::B
   alias::NTuple{N,Bool}
+  y::Y
+  cx::C
 end
 (s::AliasZBack)(dy) = s.back(dy)
 function (s::AliasZBack)(dy::Ref)
   ȳ = unthunk_tangent(dy)
   dxs = s.back(ȳ)
   dxs === nothing && return nothing
-  return map((is_y, dx) -> is_y && dx isa NamedTuple ? replace_cotangent(ȳ, dx) : dx, (false, s.alias...), dxs)
+  return map((is_y, dx) -> is_y && dx isa NamedTuple ? replace_cotangent(s.cx, s.y, ȳ, dx) : dx, (false, s.alias...), dxs)
 end
 
 
@@ -290,7 +292,7 @@ As per [`chain_rrule`](@ref) but with support for kwargs.
 """
 @inline function chain_rrule_kw(config, kwf, kwargs, f, args...)
   y, back = rrule(config, f, args...; kwargs...)
-  return y, kw_pullback(zback(back, args, y))
+  return y, kw_pullback(zback(back, args, y, config))
 end
 
 @inline function kw_pullback(zb)
