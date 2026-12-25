@@ -5,6 +5,7 @@ using LinearAlgebra
 using FillArrays: Fill
 using JLArrays: JLArray
 using LogExpFunctions: logaddexp
+using StaticArrays: SVector
 
 @testset "ChainRules integration" begin
     @testset "ChainRules basics" begin
@@ -420,6 +421,59 @@ using LogExpFunctions: logaddexp
         @test_throws MethodError pullback(h_ambig, 1, 2)
       end
     end
+end
+
+struct Moments{T}; μ::T; σ::T; end
+struct Moments32; μ::Float32; σ::Float32; end
+moments(μ, σ) = Moments(μ, σ)
+logdensity(d, y) = -abs2((y - d.μ) / d.σ) / 2
+momentsrule(d, y) = d.μ^2 * y + d.σ
+ChainRulesCore.rrule(::typeof(momentsrule), d::Moments, y) =  # not the derivative, to tell if it is used
+  momentsrule(d, y), Δ -> (NoTangent(), Tangent{typeof(d)}(μ = 100Δ, σ = 10Δ), 7Δ)
+
+# JLArrays take the path of GPU broadcasts, in forward mode, which leaked its `Dual`s here. #1116
+@testset "GPU broadcasts of structs" begin
+  same(a, b) = b === nothing ? a === nothing || iszero(a) : a ≈ b
+  same(a::Union{Tuple, NamedTuple}, b::Union{Tuple, NamedTuple}) = keys(a) == keys(b) && all(map(same, Tuple(a), Tuple(b)))
+  same(a::JLArray, b::Array) = all(map(same, Array(a), b))
+  jl(x) = x isa Array ? JLArray(x) : x
+  μ, σ, y = Float32[0.1, 0.2, 0.3], Float32[0.5, 0.7, 0.9], Float32[1, 2, 3]
+  z = ComplexF32[1 + 2im, 3 - im, -im]
+  shift(d, v, s) = Moments(d.μ + v * s, d.σ)
+  for (f, args...) in [
+      ((μ, σ, y) -> (d = moments.(μ, σ); sum(logdensity.(d, y))), μ, σ, y),
+      ((μ, z) -> (d = ((μ, z) -> (a = (z, 2), b = Moments(SVector(μ, 2μ), SVector(μ, 1)))).(μ, z);
+                  sum((d -> abs2(d.a[1]) * d.a[2] * sum(d.b.μ .* d.b.σ)).(d))), μ, z),
+      # fields that must be of one type
+      ((d, y, s) -> sum(d -> d.μ^2 * d.σ, shift.(d, y', s)), Moments.(μ, σ), y, 0.1f0),
+      # other arguments than arrays of the size of the output, and a captured variable
+      ((r, a, c, y) -> sum(((r, a, y) -> logdensity(r, y) * a.μ * c.σ).(Ref(r), a, y)),
+       Moments(1f0, 2f0), [Moments(5f0, 6f0)], Moments(7f0, 8f0), y),
+      ((μ, σ, y) -> sum(momentsrule.(Moments.(μ, σ), y)), μ, σ, y),
+    ]
+    @test all(map(same, gradient(f, map(jl, args)...), gradient(f, args...)))
+  end
+
+  d, back = pullback((μ, σ) -> moments.(μ, σ), jl(μ), jl(σ))
+  @test d isa JLArray{Moments{Float32}} && Array(d) == moments.(μ, σ)
+  for Δ in (Moments(1f0, 2f0), (μ = 1f0, σ = 2f0), Tangent{Moments}(μ = 1f0, σ = 2f0))
+    @test map(Array, @inferred(back(jl(fill(Δ, 3))))) == (ones(3), fill(2, 3))
+  end
+  @test map(Array, back(jl(fill((μ = nothing, σ = 2f0), 3)))) == (zeros(3), fill(2, 3))
+  @test map(Array, back(jl(fill((μ = Inf32, σ = 2f0), 3)))) == (fill(Inf, 3), fill(2, 3))
+  @test_throws "cannot pull back a cotangent" back(jl(ones(Float32, 3)))
+  @test gradient(μ -> sum(d -> d.σ, (μ -> Moments(μ > 0.1f0, true)).(μ)), jl(μ)) == (nothing,)
+
+  # no spurious zero, as if the node had no input with a partial, when fused
+  @test Array(gradient(μ -> sum((d -> sqrt(d.μ)).(moments.(μ .* 1, 1f0))), jl([0f0]))[1]) == [Inf]
+
+  # fields that can't hold `Dual`s
+  d, back = pullback(μ -> Moments32.(μ, 1f0), jl(μ))
+  @test Array(d) == Moments32.(μ, 1f0)
+  @test_throws "cannot differentiate the broadcast" back(jl(fill((μ = 1f0, σ = 1f0), 3)))
+  @test (@test_logs (:warn, r"x\.μ, x\.σ") gradient(d -> sum(d -> d.μ * d.σ, d), d)) == (nothing,)
+  d = jl(Union{Nothing, Moments{Float32}}[Moments(1f0, 2f0), nothing])
+  @test (@test_logs (:warn, r"of several types") gradient(d -> sum(d -> d === nothing ? 0f0 : d.μ, d), d)) == (nothing,)
 end
 
 @testset "ChainRulesCore.rrule_via_ad" begin
