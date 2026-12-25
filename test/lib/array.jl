@@ -1,3 +1,4 @@
+using SparseArrays: sparse
 # issue 897
 
 test_rrule(ZygoteRuleConfig(), x->sum(sin, Diagonal(x)), ones(2); rrule_f=rrule_via_ad, check_inferred=false)
@@ -79,6 +80,52 @@ end
 end
 
 @testset "collect" begin
+    @testset "nested generators (#1808)" begin
+        x = [1.0, 2.0, 3.0]
+        f(x, a) = sum(map(t -> a * abs2(t), (x[i] for i in eachindex(x))))
+        @test gradient(f, x, 2.0) == (4x, 14.0)
+        @test gradient(x -> sum([abs2(t) for t in (x[i] for i in 1:3)]), x) == (2x,)
+
+        y, back = pullback(xs -> map(abs2, (t for t in xs)), Tuple(x))
+        @test y == x .^ 2
+        @test back(ones(3)) == (Tuple(2x),)
+        @test back(nothing) == (nothing,)
+        @test gradient(x -> sum(map(abs2, (t for t in x'))), x) == (2x,)
+
+        # A generator and the function mapped over it run alternately.
+        function interleaved(x)
+            n = Ref(0)
+            scale(t) = (n[] += 1; n[] * t)
+            sum(map(scale, (scale(t) for t in x)))
+        end
+        @test gradient(interleaved, x) == ([2.0, 12.0, 30.0],)
+
+        squares(x) = (t^2 for t in x)
+        @testset "$name" for (name, f, dx) in [
+            ("filter", x -> sum([t for t in squares(x) if t > 1]), [0, 4, 6]),
+            ("map", x -> sum(map(*, squares(x), x)), 3 .* x .^ 2),
+            ("enumerate", x -> sum([i * t for (i, t) in enumerate(squares(x))]), [2, 8, 18]),
+            ("take", x -> sum(collect(Iterators.take(squares(x), 2))), [2, 4, 0]),
+            ("product", x -> sum([a * b for a in squares(x), b in (2t for t in x)]), 24x .+ 28),
+            ("splat", x -> foldl(*, (x[1], squares(x)...)), [108, 36, 24]),
+        ]
+            @test gradient(f, x) == (dx,)
+        end
+    end
+
+    @testset "iterators that `map` treats differently" begin
+        d, nt = Dict(:a => 1.0, :b => 2.0), (a=1.0, b=2.0)
+        scaled(x, itr) = sum([x * t for t in itr])
+        for itr in (Set([1.0, 2.0]), values(d), (d[k] for k in keys(d)), (t for t in Set([1.0, 2.0])),
+                    (last(p) for p in pairs(nt)), (last(p) for p in IdDict(d)), (c - '`' for c in "ab"),
+                    [1.0 2.0], [1.0, 2.0]', (t for t in 3.0), sparse([1.0, 0.0, 2.0]))
+            @test gradient(scaled, 2.0, itr)[1] == 3.0
+        end
+        @test gradient(x -> sum([2t^2 for t in x']), [1.0, 2.0, 3.0]) == ([4.0, 8.0, 12.0],)
+        @test gradient(d -> sum([d[k]^2 for k in keys(d)]), d) == (Dict(:a => 2.0, :b => 4.0),)
+        @test gradient(nt -> sum([last(p)^2 for p in pairs(nt)]), nt) == ((a=2.0, b=4.0),)
+    end
+
     @testset "Dict" begin
         d = Dict(1 => 5, 2 => 6)
         k = 2

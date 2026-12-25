@@ -5,8 +5,20 @@
 using GPUArraysCore: AbstractGPUArray, AnyGPUArray
 using FillArrays: Fill
 
-const HostArray{T} = Union{Array{T},Fill{T},SubArray{T,<:Any,<:Array},
-  LinearAlgebra.Adjoint{T,<:Array},LinearAlgebra.Transpose{T,<:Array}}
+const ArrayOrView{T,N} = Union{Array{T,N},SubArray{T,N,<:Array}}
+const Flipped{T,A} = Union{LinearAlgebra.Adjoint{T,A},LinearAlgebra.Transpose{T,A}}
+const HostArray{T} = Union{ArrayOrView{T},Fill{T},Flipped{T,<:ArrayOrView}}
+
+const HostVector = ArrayOrView{<:Number,1}
+const HostMatrix = Union{ArrayOrView{<:Number,2},Flipped{<:Number,<:ArrayOrView{<:Number,2}}}
+const HostTriangular = Union{UpperTriangular{<:Number,<:HostMatrix},LowerTriangular{<:Number,<:HostMatrix},
+  UnitUpperTriangular{<:Number,<:HostMatrix},UnitLowerTriangular{<:Number,<:HostMatrix}}
+const HostSymmetric = Union{Symmetric{<:Number,<:HostMatrix},Hermitian{<:Number,<:HostMatrix}}
+const StructuredMatrix = Union{Diagonal{<:Number,<:HostVector},HostSymmetric,HostTriangular}
+const HostRowVector = Flipped{<:Number,<:HostVector}
+# Those whose cotangent `ProjectTo` restores the structure of
+const ProjectedMatrix = Union{StructuredMatrix,HostRowVector}
+const FlippedOrProjected = Union{ProjectedMatrix,Flipped{<:Number,<:ArrayOrView{<:Number,2}}}
 
 """
     IndexCotangent(x, project, dy, inds)
@@ -25,8 +37,9 @@ end
 
 const IndexThunk = Thunk{<:IndexCotangent}
 
-# For one entry of an array on the host, as `x[i]` or `view(x, i)`. It evaluates to a `OneElement`.
-const EntryThunk = Thunk{<:IndexCotangent{<:HostArray,<:Any,<:Any,<:Tuple{Vararg{Integer}}}}
+# For one entry on the host, as `x[i]` or `view(x, i)`. It evaluates to a projected `OneElement`.
+const EntryThunk{X<:Union{HostArray,StructuredMatrix}} =
+  Thunk{<:IndexCotangent{<:X,<:Any,<:Any,<:Tuple{Vararg{Integer}}}}
 
 """
     ElementCotangent(x, project, dy, ind)
@@ -43,6 +56,12 @@ end
 
 const ElementThunk = Thunk{<:ElementCotangent}
 
+# An entry of the array in a wrapper, given that of the wrapper. Unlike that of `x[i]` it evaluates
+# to an `Array`, as the pullback of the wrapper gives for any other cotangent.
+struct ParentEntry end
+(::ParentEntry)(dy) = dy
+(c::IndexCotangent{<:Any,ParentEntry})() = unbuffer(entry_buffer(c))
+
 const SingleIndexCotangent = Union{IndexThunk,ElementThunk,ChainRules.OneElement}
 
 # Keep the reads in `sum(i -> x[i] * x[i+1], ...)` sparse until the closure's
@@ -52,6 +71,10 @@ struct IndexSum{T<:Tuple{Vararg{SingleIndexCotangent}}}
 end
 const IndexSumThunk = Thunk{<:IndexSum}
 const IndexedCotangent = Union{SingleIndexCotangent,IndexSumThunk}
+
+# For one or a few entries of an `X`
+const EntryCotangent{X<:Union{HostArray,StructuredMatrix}} =
+  Union{EntryThunk{X},Thunk{<:IndexSum{<:Tuple{Vararg{EntryThunk{X}}}}}}
 
 (s::IndexSum)() = wrap_chainrules_input(unbuffer(_own(s)))
 
@@ -80,8 +103,82 @@ end
 
 # Preserve the indices of offset axes, e.g. Fill(x, (-1:1,)).
 index_coordinates(x) = CartesianIndices(map(Base.IdentityUnitRange, axes(x)))
-index_adjoint(x::HostArray, dy, inds::Tuple{Vararg{Integer}}) =
-  ProjectTo(x)(ChainRules.OneElement(only(dy), Tuple(index_coordinates(x)[inds...]), axes(x)))
+index_adjoint(x::Union{HostArray,StructuredMatrix}, dy, inds::Tuple{Vararg{Integer}}) =
+  index_projector(x)(ChainRules.OneElement(only(dy), Tuple(index_coordinates(x)[inds...]), axes(x)))
+
+function index_projector(x)
+  p = ProjectTo(x)
+  return p isa ProjectTo{AbstractArray} ? identity : p
+end
+# `ProjectTo` gives a unit triangular matrix, whose diagonal of ones isn't a cotangent
+index_projector(x::UnitUpperTriangular{<:Number,<:HostMatrix}) = strict_upper ∘ ProjectTo(parent(x))
+index_projector(x::UnitLowerTriangular{<:Number,<:HostMatrix}) = strict_lower ∘ ProjectTo(parent(x))
+strict_upper(dx) = UpperTriangular(triu(dx, 1))
+strict_lower(dx) = LowerTriangular(tril(dx, -1))
+
+# Store just the diagonal, including when the read used a linear index.
+index_storage(x, T) = zeros(T, size(x))
+index_storage(x::Diagonal, T) = Diagonal(zeros(T, size(x, 1)))
+
+function addindex!(dx::Diagonal, dy, inds::Tuple{Vararg{Integer}})
+  i, j = Tuple(CartesianIndices(dx)[inds...])
+  i == j && (dx.diag[i] += only(dy))
+  return dx
+end
+
+function entry_buffer(c::IndexCotangent)
+  dy = slice_cotangent(c)
+  dy isa AbstractZero && return nothing
+  return AccumBuffer(addindex!(index_storage(c.x, eltype(dy)), dy, c.inds), index_projector(c.x))
+end
+
+"""
+    wrapper_cotangent(back, Δ)
+
+The cotangent of `x`, given that of a wrapper of it such as `Symmetric(x)`: `back(Δ)` if that is
+an array. Entries of the wrapper become entries of `x`: making the wrapper at each step of a loop
+would otherwise make an array of the size of `x` at each.
+"""
+wrapper_cotangent(back, Δ) = _wrapper_cotangent(back, unthunk_tangent(Δ))
+wrapper_cotangent(back, t::EntryCotangent{<:StructuredMatrix}) = parent_entry(t)
+_wrapper_cotangent(back, Δ) = back(Δ)
+_wrapper_cotangent(back, ::Nothing) = nothing
+_wrapper_cotangent(back, Δ::NamedTuple) = Δ[1]  # from reading the field of the wrapper with `x`
+
+function parent_entry(t::EntryThunk)
+  c = t.f
+  dy = slice_cotangent(c)
+  dy isa AbstractZero && return nothing
+  d, inds = parent_entry(c.x, only(dy), Tuple(CartesianIndices(c.x)[c.inds...])...)
+  return Thunk(IndexCotangent(parent(c.x), ParentEntry(), d, inds))
+end
+function parent_entry(t::IndexSumThunk)
+  ts = filter(!isnothing, map(parent_entry, t.f.terms))
+  return isempty(ts) ? nothing : Thunk(IndexSum(ts))
+end
+
+parent_entry(::Diagonal, d, i, j) = (i == j ? d : zero(d)), (i,)
+parent_entry(::UpperTriangular, d, i, j) = (i <= j ? d : zero(d)), (i, j)
+parent_entry(::LowerTriangular, d, i, j) = (i >= j ? d : zero(d)), (i, j)
+parent_entry(::UnitUpperTriangular, d, i, j) = (i < j ? d : zero(d)), (i, j)
+parent_entry(::UnitLowerTriangular, d, i, j) = (i > j ? d : zero(d)), (i, j)
+parent_entry(x::Symmetric, d, i, j) = d, (stored(x, i, j) ? (i, j) : (j, i))
+parent_entry(x::Hermitian, d, i, j) =
+  i == j ? (oftype(d, real(d)), (i, j)) : stored(x, i, j) ? (d, (i, j)) : (conj(d), (j, i))
+stored(x, i, j) = x.uplo == 'U' ? i <= j : i >= j
+
+# `y[i, j]` is `op(x[j, i])`, or `op(x[j])` for a vector
+function flipped_entry(op, x, t::EntryThunk)
+  c = t.f
+  dy = slice_cotangent(c)
+  dy isa AbstractZero && return nothing
+  i, j = Tuple(CartesianIndices(c.x)[c.inds...])
+  return Thunk(IndexCotangent(x, ParentEntry(), op(only(dy)), x isa AbstractVector ? (j,) : (j, i)))
+end
+function flipped_entry(op, x, t::IndexSumThunk)
+  ts = filter(!isnothing, map(t -> flipped_entry(op, x, t), t.f.terms))
+  return isempty(ts) ? nothing : Thunk(IndexSum(ts))
+end
 
 # Rules may pass it to BLAS or an FFT, so are given an `Array` instead of a `OneElement`.
 wrap_chainrules_input(t::EntryThunk) = wrap_chainrules_input(t.f())
@@ -156,7 +253,8 @@ function _use_index_pullback(rule, f, args)
   return rule.method.module === ChainRules &&
     (rule.method.sig == Tuple{typeof(rrule), f, AbstractArray, Vararg} ||
      rule.method.sig == Tuple{typeof(rrule), typeof(view), AbstractArray, Integer, Vararg{Integer}}) &&
-    args[1] <: Union{HostArray{<:Number},AnyGPUArray{<:Number}}
+    (args[1] <: Union{HostArray{<:Number},AnyGPUArray{<:Number}} ||
+     args[1] <: StructuredMatrix && all(T -> T <: Union{Integer,CartesianIndex}, args[2:end]))
 end
 
 _index_pullback(_, f, args...) = ∇index(f, args...)

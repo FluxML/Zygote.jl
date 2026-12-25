@@ -1,7 +1,7 @@
 using ChainRulesCore: AbstractThunk, ProjectTo
 using FillArrays: Fill
 using JLArrays: JLArray
-using LinearAlgebra: dot
+using LinearAlgebra: dot, triu
 using NNlib: NNlib  # for `NNlib.scatter!` on a GPU
 import ForwardDiff
 
@@ -170,6 +170,18 @@ import ForwardDiff
     @test back(nothing) == (nothing,)
   end
 
+  @testset "scans with a captured array (#1808)" begin
+    x = rand(2000)
+    for f in (x -> foldl((s, i) -> s + x[i]^2, eachindex(x); init=0.0),
+              x -> accumulate((s, i) -> s + x[i]^2, eachindex(x); init=0.0)[end],
+              # without `init`, the 0 is the initial value
+              x -> foldl((s, i) -> s + x[i]^2, 0:length(x)),
+              x -> accumulate((s, i) -> s + x[i]^2, 0:length(x))[end])
+      @test gradient(f, x) == (2x,)
+      @test @allocated(gradient(f, x)) < 200 * sizeof(x)
+    end
+  end
+
   # `f` summed over the entries of `xs`, by index or iterating
   by_index(f, xs) = (s = 0.0; for i in eachindex(xs); s += f(xs[i]); end; s)
   by_iterate(f, xs) = (s = 0.0; for x in xs; s += f(x); end; s)
@@ -231,10 +243,63 @@ import ForwardDiff
     x = [1.0, 2.0, 3.0]
     @test gradient(f, x)[1] == dx
     @test gradient(x -> sum(gradient(f, x)[1]), x)[1] == ddx
-    name == "a transpose" && continue  # quadratic, as the gradient of an entry is projected (#1808)
     y = rand(4000)
     gradient(f, y)
     @test @allocated(gradient(f, y)) < 200 * sizeof(y)  # not an array like `y` per entry
+  end
+
+  @testset "scalar reads of wrapped arrays (#1808)" begin
+    v, x = rand(2000), rand(45, 45)
+    upper = UpperTriangular(ones(size(x)))
+    function diagloop(x)
+      d = Diagonal(x)
+      s = 0.0
+      for i in eachindex(x)
+        s += d[i, i]^2
+      end
+      return s
+    end
+    for (f, a, dx) in (
+        (v -> by_index(abs2, v'), v, 2v),
+        (diagloop, v, 2v),
+        (v -> sum(i -> Diagonal(v)[i, i]^2, eachindex(v)), v, 2v),
+        (x -> by_index(abs2, Symmetric(x, :L)), x, LowerTriangular(4x) - Diagonal(2x)),
+        (x -> by_iterate(identity, UpperTriangular(x)), x, upper),
+        (x -> sum(i -> Symmetric(x)[i], eachindex(x)), x, 2upper - Diagonal(upper)),
+        (x -> by_index(abs2, Symmetric(x')), x, LowerTriangular(4x) - Diagonal(2x)),
+        (x -> by_index(abs2, UnitUpperTriangular(view(x, :, :))'), x, 2triu(x, 1)),
+        (v -> sum(i -> Diagonal(view(v, :))[i, i], eachindex(v)), v, one.(v)),
+        # more than one read of the wrapper, or a use of the whole of it, at one of the steps
+        (v -> sum(i -> (r = v'; r[i] * r[i]), eachindex(v)), v, 2v),
+        (v -> (r = v'; s = 0.0; for i in eachindex(v); s += r[i]; i == 1000 && (s += sum(2r)); end; s), v, 3 .* one.(v)),
+        (v -> (r = v'; s = 0.0; for i in eachindex(v); s += r[i]; i == 2000 && (s += sum(2r)); end; s), v, 3 .* one.(v)),
+    )
+      @test gradient(f, a) == (dx,)
+      @test @allocated(gradient(f, a)) < 200 * sizeof(a)
+    end
+
+    @test gradient(v -> imag(v'[2] + transpose(v)[1]), ones(ComplexF64, 2)) == ([im, -im],)
+    @test gradient(v -> Diagonal(v)[1, 2] + Diagonal(v)[4], [1., 2.]) == ([0., 1.],)
+    @test gradient(w -> w[1, 2] + 3w[2, 1], Symmetric(ones(2, 2))) == ([0 2; 2 0],)
+    @test gradient(x -> LowerTriangular(x)[1, 2] + LowerTriangular(x)[2, 1], ones(2, 2)) == ([0 0; 1 0],)
+    @test gradient(x -> imag(Hermitian(x, :L)[1, 2] + Hermitian(x)[2, 2]), ones(ComplexF64, 2, 2)) == ([0 0; -im 0],)
+
+    # can be mutated, as the gradient of any other use of the wrapper
+    @test gradient(v -> Diagonal(v)[2, 2], [1., 2.])[1] isa Vector
+    @test gradient(x -> Symmetric(x)[2, 1], ones(2, 2))[1] isa Matrix
+
+    # a field of the wrapper
+    c = [1. 2.; 3. 4.]
+    for W in (Symmetric, Hermitian, UpperTriangular, UnitLowerTriangular)
+      @test gradient(x -> sum(W(x).data .* c), ones(2, 2)) == (c,)
+    end
+  end
+
+  @testset "second derivatives of reads of $(nameof(W))" for (W, ddx) in (
+      Symmetric => [0 6; 0 1], Hermitian => [0 6; 0 1], UnitUpperTriangular => [0 6; 0 0], adjoint => [0 0; 6 1])
+    f(x) = (w = W(x); w[1, 2]^3 + w[1, 1] * w[2, 2])
+    df(x) = (dx = gradient(f, x)[1]; dx[1, 1] + dx[1, 2] + dx[2, 1])
+    @test gradient(df, ones(2, 2)) == (ddx,)
   end
 
   @testset "second derivatives of loops over arrays of arrays and structs" begin
