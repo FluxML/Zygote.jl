@@ -71,6 +71,7 @@ end
   @test gradient(x -> sum(abs2, CuArray(view(x, 1:2, :))), r)[1] ≈ [2 .* r[1:2, :]; zeros(1, 3)]
   @test gradient(x -> sum(abs2, CuArray{Float64}(x)), cu(r))[1] isa CuArray{Float32}
   @test gradient(x -> sum(abs2, CuArray(x)), cu(sparse(r)))[1] isa CuSparseMatrixCSC
+  @test gradient(x -> sum(abs2, CuArray(x)), cu(sparse(r[:, 1])))[1] isa CuArray
 end
 
 # https://github.com/FluxML/Zygote.jl/issues/730
@@ -84,6 +85,16 @@ end
   end
   @test collect(gradient(x -> sum(x .* CUDA.ones(size(x)...)), x)[1]) == [1, 1]
   @test gradient(x -> sum(x .* CUDA.rand_logn(2; mean = 0.0, stddev = 1.0)), x)[1] isa CuArray
+  @testset "keywords of $f" for (f, g) in ((CUDA.randn, identity), (CUDA.rand_logn, exp))
+    draw(μ, σ) = (CUDA.seed!(1); f(Float32, 4; mean = μ, stddev = σ))
+    CUDA.seed!(1)
+    z = collect(CUDA.randn(Float32, 4))
+    y, back = pullback(draw, 0.5, 2f0)
+    @test y isa CuArray{Float32} && collect(y) ≈ g.(0.5f0 .+ 2f0 .* z) ≈ collect(draw(0.5, 2f0))
+    dg = g === exp ? collect(y) : ones(4)
+    @test all(back(CUDA.ones(Float32, 4)) .≈ (sum(dg), sum(dg .* z)))
+    @test gradient(σ -> sum(f(3; stddev = σ)), 2.0)[1] isa Float64
+  end
   @test collect(gradient(x -> (CUDA.seed!(1); sum(x)), x)[1]) == [1, 1]
   @test collect(gradient(x -> sum(x) * length(CuArray{Float32}(undef, 3)), x)[1]) == [3, 3]
 
