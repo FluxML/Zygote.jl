@@ -436,6 +436,31 @@ end
   @test !any(p -> p[3] === typeof(Base.diff_names), sigs)
 end
 
+# Differentiating the construction of these types would add a specialization of `_pullback` on every call
+@testset "types with `where` (#1509)" begin
+  bounded(x) = Array{T,N} where {Int<:T<:Real, N}
+  nested(x) = Vector{S} where {T<:Real, S<:AbstractArray{T}}
+  static(x::Vector{T}) where T = Vector{<:T}
+  dynamic(x) = (T = eltype(x); Vector{>:T})
+  isnum(x) = x isa AbstractArray{<:Number} ? sum(abs2, x) : zero(eltype(x))
+  kw(x; y::AbstractArray{<:Number}) = sum(x .* y)
+  annotated(x) = kw(x; y = x)
+  x = [1.0, 2.0]
+
+  m = only(filter(methods(Zygote._pullback)) do m
+    m.sig == Tuple{typeof(Zygote._pullback), Zygote.AContext, Any, Vararg{Any}}
+  end)
+  nspecializations() = count(_ -> true, Base.specializations(m))
+  for f in (bounded, nested, static, dynamic, isnum, annotated)
+    @test Zygote._pullback(Context(), f, x)[1] == f(x)
+    n = nspecializations()
+    Zygote._pullback(Context(), f, x)
+    @test nspecializations() == n
+  end
+  @test gradient(isnum, x) == gradient(annotated, x) == (2x,)
+  @test gradient(x -> sum(abs2, gradient(isnum, x)[1]), x) == (8x,)
+end
+
 @testset "`getproperty` generator is not compiled per field name" begin
     Gaussian = _Gaussian(:specialization)
     @test gradient(g -> g.m * g.P, Gaussian(2.0, 3.0))[1] == (m = 3.0, P = 2.0)

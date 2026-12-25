@@ -52,7 +52,9 @@ function dual(ir)
       Δs[v] = nothing
     elseif isexpr(st.expr, :foreigncall, :isdefined)
       Δs[v] = push!(pr, xcall(Forward, :zerolike, v))
-    elseif isexpr(st.expr, :call) && st.expr.args[1] == GlobalRef(Core, :_typeof_captured_variable)
+    elseif isexpr(st.expr, :call) && st.expr.args[1] in (GlobalRef(Core, :_typeof_captured_variable),
+                                                         GlobalRef(Core, :TypeVar),
+                                                         GlobalRef(Core, :UnionAll))
       Δs[v] = nothing
     elseif isexpr(st.expr, :call) && st.expr.args[1] == GlobalRef(Core, :has_free_typevars)
       Δs[v] = false
