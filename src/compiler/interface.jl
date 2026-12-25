@@ -120,7 +120,10 @@ end
 # interface2.jl
 
 # Wrappers
-_pullback(f, args...) = _pullback(Context(), f, args...)
+@inline function _pullback(f::F, args::Vararg{Any,N}) where {F,N}
+  y, back = _pullback(Context(), f, args...)
+  y, Δ -> unref(back(Δ))
+end
 
 tailmemaybe(::Nothing) = nothing
 tailmemaybe(x::Tuple) = unthunk_tangent(Base.tail(x))
@@ -128,7 +131,13 @@ tailmemaybe(x::Tuple) = unthunk_tangent(Base.tail(x))
 # unthunking is essentially an identity operation on a lazy value, but
 # `@adjoint unthunk_tangent(x) = unthunk_tangent(x), ȳ -> (ȳ,)` is not enough to make
 # nested AD work, so define
-@adjoint tailmemaybe(xs::Tuple) = tailmemaybe(xs), x̄s -> ((nothing, x̄s...),)
+@adjoint tailmemaybe(xs::Tuple) = tailmemaybe(xs), x̄s -> ((nothing, _unthunk_cotangent(Base.tail(xs), x̄s)...),)
+
+# A `Ref` is unthunked into a `ByRef`, whose uses add to the cotangent of the `Ref` in the context.
+_unthunk_cotangent(x, x̄) = x̄
+_unthunk_cotangent(::RefValue, x̄) = nothing
+@generated _unthunk_cotangent(x::Container, x̄::Container) =
+  _holds_ref(x) ? :(map(_unthunk_cotangent, x, x̄)) : :x̄
 
 
 """
@@ -180,7 +189,10 @@ julia> back([2.0, nothing])
 (2.0,)
 ```
 """
-@inline pullback(f::F, args::Vararg{Any,N}) where {F,N} = pullback(f, Context(), args...)
+@inline function pullback(f::F, args::Vararg{Any,N}) where {F,N}
+  y, back = _pullback(Context(), f, args...)
+  y, Δ -> unref(tailmemaybe(back(Δ)))
+end
 function pullback(f::F, cx::AContext, args::Vararg{Any,N}) where {F,N}
   y, back = _pullback(cx, f, args...)
   y, Δ -> tailmemaybe(back(Δ))
@@ -589,7 +601,7 @@ function pullback(f, ps::Params)
     end
     back(Δ)
     for p in ps
-      cache(cx)[p] = _maybe_unthunk(cache(cx)[p])
+      cache(cx)[p] = unref(_maybe_unthunk(cache(cx)[p]))
     end
     Grads(cx.cache, ps)
   end

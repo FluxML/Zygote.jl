@@ -4,7 +4,6 @@
 @inline ZygoteRules.unthunk_tangent(x::NTuple{N,Union{Nothing,Number}}) where N = x
 @inline ZygoteRules.unthunk_tangent(x::AbstractArray{<:Number,N}) where N = x
 @inline ZygoteRules.unthunk_tangent(x::AbstractArray) = map(unthunk_tangent, x)
-@inline ZygoteRules.unthunk_tangent(r::Base.RefValue) = r[] = unthunk_tangent(r[])
 ZygoteRules.unthunk_tangent(d::IdDict) = IdDict([unthunk_tangent(k) => unthunk_tangent(v) for (k, v) in d])
 @non_differentiable unthunk_tangent(::IdDict)
 # In place, as the cotangent of a dictionary has to stay the one in the cache, see `grad_mut`.
@@ -174,8 +173,6 @@ Convert `dx` from the format Zygote uses internally to differentials types Chain
   # This produces Tangent{Any} since it does not get to see the primal, `x`.
   ChainRulesCore.Tangent{Any, typeof(xp)}(xp)
 end
-# For mutable types, including x=Ref(1), Zygote makes Ref{Any}(::NamedTuple)
-@inline wrap_chainrules_input(dx::Ref) = wrap_chainrules_input(dx[])
 # For arrays, whitelist the safe ones, but always look inside Any[]:
 @inline wrap_chainrules_input(dxs::AbstractArray{<:Number}) = dxs
 # From `x[i]`, which rules may pass to BLAS or an FFT
@@ -263,12 +260,38 @@ The pullback is appropriately wrapped up to follow Zygote conventions.
 """
 @inline function chain_rrule(config, f, args...)
   y, back = rrule(config, f, args...)
-  return y, zback(back, args)
+  return y, zback(back, args, y, config)
 end
 
 zback(back, args) = ZBack(back)
 # Functions, types and `Val`s for e.g. `literal_pow(^, x, Val(2))` and `convert(T, x)`.
 zback(back, ::Tuple{Vararg{Union{Number,Function,Type,Val}}}) = ScalarZBack(ZBack(back))
+zback(back, args, y, config) =
+  _is_mutable_struct(y) ? AliasZBack(zback(back, args), map(x -> x === y, args), y, config.context) : zback(back, args)
+
+@generated _is_mutable_struct(::T) where {T} =
+  ismutabletype(T) && !(T <: Union{Number,AbstractArray,AbstractDict,AbstractString,Symbol,Type,Module})
+
+"""
+  AliasZBack(back, alias, y, cx) <: Function
+
+The pullback of a rule that returns a mutable object `y`, which is the `i`-th argument if `alias[i]`.
+What the rule gives for that argument then takes the place of the cotangent it got, as both are
+for the same object.
+"""
+struct AliasZBack{B,N,Y,C} <: Function
+  back::B
+  alias::NTuple{N,Bool}
+  y::Y
+  cx::C
+end
+(s::AliasZBack)(dy) = s.back(dy)
+function (s::AliasZBack)(dy::Ref)
+  ȳ = unthunk_tangent(dy)
+  dxs = s.back(ȳ)
+  dxs === nothing && return nothing
+  return map((is_y, dx) -> is_y && dx isa NamedTuple ? replace_cotangent(s.cx, s.y, ȳ, dx) : dx, (false, s.alias...), dxs)
+end
 
 
 """
@@ -279,7 +302,7 @@ As per [`chain_rrule`](@ref) but with support for kwargs.
 """
 @inline function chain_rrule_kw(config, kwf, kwargs, f, args...)
   y, back = rrule(config, f, args...; kwargs...)
-  return y, kw_pullback(zback(back, args))
+  return y, kw_pullback(zback(back, args, y, config))
 end
 
 @inline function kw_pullback(zb)
@@ -424,4 +447,4 @@ z2d(dx::NamedTuple{L,S}, primal::AbstractDict) where {L,S<:Tuple{Vararg{Union{Nu
   end
 end
 
-z2d(dx::Ref, primal) = z2d(dx[], primal)  # mutable structs
+z2d(dx::Union{Base.RefValue,ByRef}, primal) = ref_tangent(dx)  # mutable structs

@@ -499,8 +499,8 @@ end
 
   # Field access of contents:
   @test gradient(x -> abs2(x.x) + 7 * x.x.re, Ref(1+im)) == ((x = 9.0 + 2.0im,),)
-  @test_broken gradient(x -> abs2(x[1].x) + 7 * x[1].x.re, [Ref(1+im)]) == ([(x = 9.0 + 2.0im,)],)
-  @test_broken gradient(x -> abs2(x[1].x) + 7 * real(x[1].x), [Ref(1+im)]) == ([(x = 9.0 + 2.0im,)],)  # worked on 0.6.0, 0.6.20
+  @test gradient(x -> abs2(x[1].x) + 7 * x[1].x.re, [Ref(1+im)]) == ([(x = 9.0 + 2.0im,)],)
+  @test gradient(x -> abs2(x[1].x) + 7 * real(x[1].x), [Ref(1+im)]) == ([(x = 9.0 + 2.0im,)],)
 
   @test gradient(x -> abs2(x[].x) + 7 * real(x[].x), Ref(Ref(1+im))) == ((x = (x = 9.0 + 2.0im,),),) # gave `nothing` from 0.6.0 to 0.6.41
 
@@ -564,6 +564,93 @@ end
   i1 = 1
   @test gradient(x -> sum(x[i1].x .+ x[1].x)^3, y2)[1] == ((x = [216.0],),)  # fails on v0.6.0 v0.6.41
   @test gradient(x -> sum(x[i1].x .+ x[1].x)^3, y3)[1] == ((x = [216.0],),)
+end
+
+@testset "mutable object used more than once (#1111)" begin
+  mutable struct MutX; x; end
+  struct ImmA; a; end
+  f(v) = v.a.x^2 + 7v.a.x
+
+  g = gradient(f, ImmA(MutX(3.0)))
+  @test g === ((a = (x = 13.0,),),)
+  @test gradient(v -> f(v) + 5v.a.x, ImmA(MutX(3.0))) == ((a = (x = 18.0,),),)
+  @test gradient(f, (a = MutX(3.0),)) == ((a = (x = 13.0,),),)
+  @test gradient(v -> f(v.a), ImmA(ImmA(MutX(3.0)))) == ((a = (a = (x = 13.0,),),),)
+  @test gradient(v -> f(v.a.x), ImmA(MutX(ImmA(MutX(3.0))))) == ((a = (x = (a = (x = 13.0,),),),),)
+  @test gradient(v -> f(ImmA(v[1])), [Ref(3.0), Ref(1.0)]) == ([(x = 13.0,), nothing],)
+  @test gradient(v -> f(ImmA(v.a[1])), ImmA([MutX(3.0)])) == ((a = [(x = 13.0,)],),)
+  d = gradient(v -> f(ImmA(v.a[:k])), ImmA(Dict(:k => MutX(3.0))))[1].a
+  @test d == Dict(:k => (x = 13.0,))
+  @test gradient(d -> sum([v.x^2 for (k, v) in d]), Dict(:k => MutX(3.0))) == (Dict(:k => (x = 6.0,)),)
+  @test pullback(f, ImmA(MutX(3.0)))[2](1.0) == g
+
+  # Every occurrence of an object has its whole gradient
+  p = MutX(3.0)
+  @test gradient(v -> v.a.x^2 + 7v.b.x, (a = p, b = p)) == ((a = (x = 13.0,), b = (x = 13.0,)),)
+
+  # An object made or changed by the function
+  @test gradient(x -> f(ImmA(MutX(x))), 3.0) == (13.0,)
+  @test gradient(x -> f((a = [Ref(x)][1],)), 3.0) == (13.0,)
+  @test gradient(3.0) do x
+    v = ImmA(MutX(x))
+    v.a.x = v.a.x^2
+    f(v)
+  end == (6 * (2 * 9.0 + 7),)
+
+  # Closures are immutable structs too, also in the rules of ChainRules
+  @test gradient(p -> sum(map(i -> i * p.x, 1:3)), p) == ((x = 6.0,),)
+  @test gradient(p -> sum(i -> i * p.x, 1:3), p) == ((x = 6.0,),)
+
+  # Rules that pass the cotangent of the object on
+  @test gradient(v -> v[1:1][1].x^2 + 7v[1:1][1].x + v[1].x, [MutX(3.0)]) == ([(x = 14.0,)],)
+  @test gradient(v -> (w = v[[1, 1]]; w[1].x^2 + 7w[2].x), [Ref(3.0)]) == ([(x = 13.0,)],)
+  @test gradient(x -> deepcopy(MutX(x)).x^2, 3.0) == (6.0,)
+  @test gradient(v -> deepcopy(v).a.x^2 + v.a.x, ImmA(MutX(3.0))) == ((a = (x = 7.0,),),)
+  @test gradient(x -> Zygote.hook(identity, MutX(x)).x^2, 3.0) == (6.0,)
+  @test gradient(x -> Zygote.hook(identity, ImmA([MutX(x)])).a[1].x^2, 3.0) == (6.0,)
+  @test gradient(x -> Zygote.hook(identity, MutX(ImmA(MutX(x)))).x.a.x^2, 3.0) == (6.0,)
+  @test gradient(x -> Zygote.hook(d -> (x = 2d.x,), MutX(x)).x^2, 3.0) == (12.0,)
+  @test gradient(x -> Zygote.hook(Returns(nothing), ImmA(MutX(x))).a.x^2 + x, 3.0) == (1.0,)
+
+  # A pullback with its own context, as in the docs
+  recompute(f, x) = f(x)
+  Zygote.@adjoint recompute(f, x) = f(x), ȳ -> Zygote._pullback(f, x)[2](ȳ)
+  @test gradient(v -> recompute(f, v) + v.a.x, ImmA(MutX(3.0))) == ((a = (x = 14.0,),),)
+  @test gradient(x -> recompute(p -> p.x^2, MutX(x)), 3.0) == (6.0,)
+
+  # An object which refers to itself
+  c = MutX(nothing)
+  c.x = (c, 2.0)
+  @test gradient(c -> c.x[1].x[2]^2, c) == ((x = (nothing, 4.0),),)
+
+  @test gradient(x -> gradient(f, ImmA(MutX(x)))[1].a.x^2, 3.0) == (52.0,)
+end
+
+@testset "adjoints of functions that return a mutable object" begin
+  mutable struct MutXY; x; y; end
+  readwith(f, x) = MutXY(x, 2x)
+  Zygote.@adjoint readwith(f, x) = MutXY(x, 2x), Δ -> (nothing, f(Δ))
+  dx(f) = gradient(x -> (p = readwith(f, x); p.x^2 + p.y), 3.0)[1]
+  # The cotangent reads like a `NamedTuple`
+  @test dx(Δ -> Δ.x + 2Δ.y) == 8.0
+  @test dx(Δ -> ((; x, y) = Δ; x + 2y)) == 8.0
+  @test dx(Δ -> ((x, y) = Δ; x + 2y)) == 8.0
+  @test dx(Δ -> Δ[:x] + 2Δ[2] + length(Δ)) == 10.0
+  @test dx(Δ -> haskey(Δ, :x) && !haskey(Δ, :z) && keys(Δ) == propertynames(Δ) == (:x, :y) ? get(Δ, :z, 1.0) : 0.0) == 1.0
+  @test dx(Δ -> sum(map(d -> 2d, Δ))) == 14.0
+  @test dx(Δ -> sum(values(Δ)) + last(last(pairs(Δ)))) == 8.0
+  @test dx(Δ -> sum(merge((; Δ..., y = 0.0), (z = 1.0,)))) == 7.0
+  @test dx(Δ -> Δ === nothing ? 0.0 : Zygote.accum(Δ, (x = 1.0, y = nothing)).x) == 7.0
+  @test dx(Δ -> Δ == (x = 6.0, y = 1.0) ? 1.0 : 0.0) == 1.0
+  # ... and like a `Ref` of one, as before 0.7.6
+  @test dx(Δ -> Δ isa Ref ? Δ[].x : 0.0) == 6.0
+
+  nested(x) = (a = [MutXY(x, MutXY(x, x))],)
+  Zygote.@adjoint nested(x) = nested(x), Δ -> (Δ.a[1].x + Δ.a[1].y.x,)
+  @test gradient(x -> (q = nested(x); q.a[1].x^2 + 2q.a[1].y.x + q.a[1].x), 3.0) == (9.0,)
+
+  mutable struct MutNew; x; MutNew(args...) = new(args...); end
+  @test gradient(x -> (p = MutNew(x); p.x^2 + p.x), 3.0) == (7.0,)
 end
 
 @testset "NamedTuples" begin
