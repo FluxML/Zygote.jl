@@ -135,8 +135,8 @@ end
 
 # This rule behaves much like the getindex adjoint,
 # just with an (internal) ordinal index instead of a key.
-function _pullback(cx::AContext, ::typeof(iterate), d::Dict, i)
-  iter = iterate(d, i)
+function _pullback(cx::AContext, ::typeof(iterate), d::Union{Dict,IdDict}, i...)
+  iter = iterate(d, i...)
   function dict_iterate_pullback(Δ)
     (iter === nothing || Δ === nothing) && return
     k, v = iter[1]
@@ -149,22 +149,26 @@ function _pullback(cx::AContext, ::typeof(iterate), d::Dict, i)
   return iter, dict_iterate_pullback
 end
 
-# ...while this one is to avoid duplicating code or differentiating skip_deleted.
-# The alternative would be to write a rule for the private _iterate(::Dict, i).
-function _pullback(cx::AContext, ::typeof(iterate), d::Dict)
-  # Calculation of i is the same used in iterate(::Dict)
-  return _pullback(cx, iterate, d, Base.skip_deleted(d, d.idxfloor))
+# No gradient for keys, unless they are implicit parameters.
+function _pullback(cx::AContext, ::typeof(iterate), ks::Base.KeySet, i...)
+  iter = iterate(ks, i...)
+  function keys_iterate_pullback(Δ)
+    iter === nothing || Δ === nothing || accum_param(cx, iter[1], Δ[1])
+    return nothing
+  end
+  return iter, keys_iterate_pullback
 end
 
 function _pullback(cx::AContext, ::typeof(iterate), vi::Base.ValueIterator{<:Dict}, i::Int)
   iter = iterate(vi, i)
+  # Same as vi.dict.keys[i], but without reaching into Dict internals. Not in the pullback,
+  # as by then the dict may have been rehashed.
+  # Iterating the dict instead of keys() is to hit the rules above in nested AD.
+  k = iter === nothing ? nothing : iterate(vi.dict, i)[1][1]
   function values_iterate_pullback(Δ)
     (iter === nothing || Δ === nothing) && return
     v, dv = iter[1], Δ[1]
     accum_param(cx, v, dv) === nothing && return
-    # Same as vi.dict.keys[i], but without reaching into Dict internals.
-    # Iterating the dict instead of keys() is to hit the rules above in nested AD.
-    k = iterate(vi.dict, i)[1][1]
     grad = grad_mut(cx, vi.dict)
     grad[k] = accum(get(grad, k, nothing), dv)
     return (nothing, (; dict = grad), nothing)

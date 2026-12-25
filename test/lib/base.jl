@@ -55,6 +55,13 @@
         @test gradient(sumkv, d_num)[1] == Dict(:a => 1, :b => 2, "c" => 1)
 
         @test gradient(sumvals, d_num)[1] == Dict(:a => 1, :b => 1, "c" => 1)
+
+        # https://github.com/FluxML/Zygote.jl/issues/1421
+        sumkeys(d) = sum(k -> 2d[k], keys(d))
+        for (f, scale) in ((sumkv, [1, 2, 1]), (sumvals, [1, 1, 1]), (sumkeys, [2, 2, 2]))
+            @test gradient(x -> f(IdDict(:a => x[1], :b => x[2], "c" => x[3])), [3.0, 4.0, 5.0]) == (scale,)
+        end
+        @test gradient(x -> sum(k -> k * x, keys(Dict(2.0 => 1, 3.0 => 1))), 1.0) == (5.0,)
     end
 
     @testset "Dict comprehensions, map and sum" begin
@@ -79,6 +86,7 @@
             ("comprehension of keys", d -> sum([k * sum(d[k]) for k in keys(d)]), identity),
             ("some of the values", d -> sum([sum(v) for v in values(d) if v[2] > 0.5]), k -> k > 1),
             ("some of the pairs", d -> sum([k * sum(v) for (k, v) in d if k > 1]), k -> k > 1 ? k : 0),
+            ("splatted values", d -> sum(vcat(values(d)..., [1.0])), k -> 1),
             ("one of the values", d -> map(sum, values(d))[i2], k -> k == 2),
             ("values and getindex", d -> 3sum(d[2]) + sum(map(sum, values(d))) + sum(d[1]), k -> (2, 4, 1)[k]),
             ("all together", d -> sum(map(sum, values(d))) + sum(sum, values(d)) + sum([k * sum(v) for (k, v) in d]), k -> 2 + k),
@@ -100,6 +108,17 @@
 
         loopvalues(d) = (s = 0.0; for v in values(d); s += sum(v); end; s)
         @test gradient(loopvalues, d)[1] == Dict(k => ones(2) for k in 1:3)  # no thunks
+
+        # Adding entries rehashes the dictionary
+        function addentries(x)
+            d = build(x)
+            s = loopvalues(d)
+            for i in 4:100
+                d[i] = x
+            end
+            return s
+        end
+        @test gradient(addentries, x)[1] ≈ 2x .+ 1
 
         nested(x) = sum(gradient(d -> sum([sum(abs2, v) for (_, v) in d]), build(x))[1][2])
         @test gradient(nested, x)[1] ≈ [0, 4x[2] + 2, 0]

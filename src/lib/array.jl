@@ -332,6 +332,7 @@ end
 _collect_generators(iter, ::Val{false}) = iter
 _collect_generators(iter, ::Val{true}) = _collect_generators(iter)
 _collect_if_generator(iter) = _collect_generators(iter, Val(_has_generator(iter)))
+_collect_if_generator(iter::Base.ValueIterator) = [v for v in iter]
 
 # `f, xs` such that `iter` gives `f(x) for x in xs`
 _split_generators(iter) = identity, iter
