@@ -400,7 +400,8 @@ end
   end
 end
 
-# Methods of modules such as those of JLLs are interpreted, from code that they hold uncompressed.
+# Methods of modules such as those of JLLs are interpreted. Since Julia 1.12 they then hold their code
+# uncompressed, which IRTools before 0.4.27 let the generators overwrite.
 module Interpreted
 Base.Experimental.@compiler_options compile=min optimize=0 infer=false
 double(x) = 2x
@@ -412,12 +413,11 @@ end
                      (Interpreted.triple, 3.0, f -> Zygote.pushforward(f, 1.0)(1.0)))
     # Interpret `f` before the generators see it, so keep `D` from being inferred ahead of time.
     Base.invokelatest(f, 1.0)
-    src = only(methods(f)).source
-    @test src isa Core.CodeInfo
-    code = copy(src).code
+    source() = copy(Base.uncompressed_ast(only(methods(f)))).code
+    code = source()
     @test Base.invokelatest(D, f) == dx
     # Calling `f` with its code overwritten can crash.
-    @test src.code == code && Base.invokelatest(f, 1.0) == dx
+    @test source() == code && Base.invokelatest(f, 1.0) == dx
   end
 end
 

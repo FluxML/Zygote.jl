@@ -77,9 +77,9 @@ function dual(ir)
 end
 
 @dynamo function _pushforward(_, x...)
-  m = Zygote.meta_copy(Tuple{x...})
-  m === nothing && return :(error("non-differentiable function $(args[2])"))
-  ir = Zygote.instrument(IR(m))
+  ir = IR(x...)
+  ir === nothing && return :(error("non-differentiable function $(args[2])"))
+  ir = Zygote.instrument(ir)
   ir.meta.code.inlineable = true
   return dual(ir)
 end

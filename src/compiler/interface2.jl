@@ -55,7 +55,7 @@ function _generate_pullback(@nospecialize(ctx), world, @nospecialize(f), @nospec
       return :($chain_rrule_f(ZygoteRuleConfig(ctx), f, args...))
     end
     # Bypass only generic rules. A later custom rule must invalidate this choice.
-    m = meta_copy(Tuple{typeof(impl), ctx, f, args...}; world)
+    m = IRTools.meta(Tuple{typeof(impl), ctx, f, args...}; world)
     foreach(e -> edge!(m, e), cr_edges)
     return m.code
   end
