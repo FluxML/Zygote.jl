@@ -400,6 +400,27 @@ end
   end
 end
 
+# Methods of modules such as those of JLLs are interpreted. Since Julia 1.12 they then hold their code
+# uncompressed, which IRTools before 0.4.27 let the generators overwrite.
+module Interpreted
+Base.Experimental.@compiler_options compile=min optimize=0 infer=false
+double(x) = 2x
+triple(x) = 3x
+end
+
+@testset "differentiating interpreted methods leaves their code intact (#1831)" begin
+  for (f, dx, D) in ((Interpreted.double, 2.0, f -> gradient(f, 1.0)[1]),
+                     (Interpreted.triple, 3.0, f -> Zygote.pushforward(f, 1.0)(1.0)))
+    # Interpret `f` before the generators see it, so keep `D` from being inferred ahead of time.
+    Base.invokelatest(f, 1.0)
+    source() = copy(Base.uncompressed_ast(only(methods(f)))).code
+    code = source()
+    @test Base.invokelatest(D, f) == dx
+    # Calling `f` with its code overwritten can crash.
+    @test source() == code && Base.invokelatest(f, 1.0) == dx
+  end
+end
+
 # Differentiating the check of the keyword names would compile again for each set of names
 @testset "keyword calls (#1821)" begin
   kw(x; a = 1, b = 2) = a * b * x
