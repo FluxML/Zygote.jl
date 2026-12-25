@@ -352,7 +352,7 @@ end
     fs = Ref.(x)
     getindex.(fs)
   end
-  @test gradient(sum∘f1179, ones(2)) == ([2.0, 2.0],)
+  @test gradient(sum∘f1179, ones(2)) == ([1.0, 1.0],)
 end
 
 @testset "Buffer" begin

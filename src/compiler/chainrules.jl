@@ -4,7 +4,10 @@
 @inline ZygoteRules.unthunk_tangent(x::NTuple{N,Union{Nothing,Number}}) where N = x
 @inline ZygoteRules.unthunk_tangent(x::AbstractArray{<:Number,N}) where N = x
 @inline ZygoteRules.unthunk_tangent(x::AbstractArray) = map(unthunk_tangent, x)
-@inline ZygoteRules.unthunk_tangent(r::Base.RefValue) = r[] = unthunk_tangent(r[])
+function ZygoteRules.unthunk_tangent(r::Base.RefValue)
+  r[] === nothing || (r[] = with_content(unthunk_tangent, r))
+  return r
+end
 ZygoteRules.unthunk_tangent(d::IdDict) = IdDict([unthunk_tangent(k) => unthunk_tangent(v) for (k, v) in d])
 @non_differentiable unthunk_tangent(::IdDict)
 
@@ -165,7 +168,8 @@ Convert `dx` from the format Zygote uses internally to differentials types Chain
   ChainRulesCore.Tangent{Any, typeof(xp)}(xp)
 end
 # For mutable types, including x=Ref(1), Zygote makes Ref{Any}(::NamedTuple)
-@inline wrap_chainrules_input(dx::Ref) = wrap_chainrules_input(dx[])
+wrap_chainrules_input(dx::Ref) =
+  dx[] === nothing ? ref_tangent(dx) : ref_tangent(dx, with_content(wrap_chainrules_input, dx))
 # For arrays, whitelist the safe ones, but always look inside Any[]:
 @inline wrap_chainrules_input(dxs::AbstractArray{<:Number}) = dxs
 # From `x[i]`, which rules may pass to BLAS or an FFT
@@ -187,6 +191,66 @@ wrap_chainrules_input(::Type{NamedTuple{L,T}}) where {L,T} = NamedTuple{L,wrap_c
   :(Tuple{$(inner...)})
 end
 =#
+
+"""
+    ByRef
+
+Marks the `Tangent` given to ChainRules for the cotangent of a mutable object, which is one
+`Ref` in the context that each use of the object adds to. What a rule passes on must remain
+that `Ref`, kept in the last field, after those of the object: copies of its content are
+partial sums, which would count the same use more than once if added up (#1111).
+"""
+struct ByRef end
+const RefTangent = Tangent{ByRef,<:NamedTuple}
+
+ref_tangent(dx::Ref) = Tangent{ByRef}(; var"#ref" = dx)
+ref_tangent(dx::Ref, content) = content
+ref_tangent(dx::Ref, content::Tangent{Any,<:NamedTuple}) =
+  Tangent{ByRef}(; ChainRulesCore.backing(content)..., var"#ref" = dx)
+
+wrap_chainrules_output(t::RefTangent) = last(ChainRulesCore.backing(t))
+ref_content(t::RefTangent) = wrap_chainrules_input(wrap_chainrules_output(t)[])
+
+Base.getproperty(t::RefTangent, name::Symbol) = getproperty(ref_content(t), name)
+Base.map(f, t::RefTangent) = map(f, ref_content(t))
+ChainRulesCore.canonicalize(t::RefTangent) = wrap_chainrules_input(wrap_chainrules_output(t))
+(::ProjectTo{<:Tangent{<:Ref}})(t::RefTangent) = t
+
+Base.:+(t::RefTangent, s::RefTangent) = _add_to_ref(t, s)
+Base.:+(t::RefTangent, s::Tangent) = _add_to_ref(t, s)
+Base.:+(s::Tangent, t::RefTangent) = _add_to_ref(t, s)
+function _add_to_ref(t, s)
+  accum(wrap_chainrules_output(t), wrap_chainrules_output(s))
+  return t
+end
+
+# `f(r[])`, with `r` empty meanwhile in case the object refers to itself
+with_content(f, r::Ref) = f(r[])
+function with_content(f, r::Base.RefValue{Any})
+  dx = r[]
+  r[] = nothing
+  y = f(dx)
+  r[] = dx
+  return y
+end
+
+function _holds_ref(T::Type)
+  T <: Union{Nothing,Number,AbstractArray{<:Number}} && return false
+  T <: AbstractArray && return _holds_ref(eltype(T))
+  T <: Union{Tuple,NamedTuple} && isconcretetype(T) && return any(_holds_ref, fieldtypes(T))
+  return true
+end
+
+"""
+    unref(dx)
+
+Replaces the `Ref`s of mutable objects in a gradient by their content, at the end of the backward pass.
+"""
+unref(dx) = dx
+unref(r::Base.RefValue) = with_content(unref, r)
+@generated unref(dx::Union{Tuple,NamedTuple,AbstractArray}) = _holds_ref(dx) ? :(map(unref, dx)) : :dx
+unref(d::Dict{Any,Any}) = Dict{Any,Any}(k => unref(v) for (k, v) in d)
+unref(d::IdDict) = IdDict([k => unref(v) for (k, v) in d])
 
 """
   _project(x, dx)
@@ -414,4 +478,4 @@ z2d(dx::NamedTuple{L,S}, primal::AbstractDict) where {L,S<:Tuple{Vararg{Union{Nu
   end
 end
 
-z2d(dx::Ref, primal) = z2d(dx[], primal)  # mutable structs
+z2d(dx::Ref, primal) = ref_tangent(dx)  # mutable structs

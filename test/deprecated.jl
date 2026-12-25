@@ -393,6 +393,11 @@ end
   i1 = 1
   @test (@test_deprecated gradient(() -> sum(y2[i1].x .+ y2[1].x)^3, Params([y1])))[y1] == [216.0]
   @test (@test_deprecated gradient(() -> sum(y3[i1].x .+ y3[1].x)^3, Params([y1])))[y1] == [216.0]
+
+  y4 = (a = MutAccum(y1),)
+  @test (@test_deprecated gradient(() -> sum(y4.a.x .^ 2) + 7sum(y4.a.x), Params([y1])))[y1] == [13.0]
+  y5 = [Ref(3.0)]
+  @test (@test_deprecated gradient(() -> y5[1][]^2 + 7y5[1][], Params([y5])))[y5] == [(x = 13.0,)]
 end
 
 @testset "implicit params: broadcasted($op, Array, Bool)" for op in (+,-,*)

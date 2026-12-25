@@ -120,7 +120,10 @@ end
 # interface2.jl
 
 # Wrappers
-_pullback(f, args...) = _pullback(Context(), f, args...)
+@inline function _pullback(f::F, args::Vararg{Any,N}) where {F,N}
+  y, back = _pullback(Context(), f, args...)
+  y, Δ -> unref(back(Δ))
+end
 
 tailmemaybe(::Nothing) = nothing
 tailmemaybe(x::Tuple) = unthunk_tangent(Base.tail(x))
@@ -180,7 +183,10 @@ julia> back([2.0, nothing])
 (2.0,)
 ```
 """
-@inline pullback(f::F, args::Vararg{Any,N}) where {F,N} = pullback(f, Context(), args...)
+@inline function pullback(f::F, args::Vararg{Any,N}) where {F,N}
+  y, back = _pullback(Context(), f, args...)
+  y, Δ -> unref(tailmemaybe(back(Δ)))
+end
 function pullback(f::F, cx::AContext, args::Vararg{Any,N}) where {F,N}
   y, back = _pullback(cx, f, args...)
   y, Δ -> tailmemaybe(back(Δ))
@@ -589,7 +595,7 @@ function pullback(f, ps::Params)
     end
     back(Δ)
     for p in ps
-      cache(cx)[p] = _maybe_unthunk(cache(cx)[p])
+      cache(cx)[p] = unref(_maybe_unthunk(cache(cx)[p]))
     end
     Grads(cx.cache, ps)
   end

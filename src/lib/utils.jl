@@ -17,7 +17,13 @@ Gradient hooks. Allows you to apply an arbitrary function to the gradient for
 """
 hook(f, x) = x
 
-@adjoint! hook(f, x) = x, x̄ -> (nothing, f(x̄),)
+@adjoint! hook(f, x) = x, x̄ -> (nothing, _set_cotangent(x̄, f(unref(x̄))))
+
+_set_cotangent(x̄, dx) = dx
+function _set_cotangent(x̄::Base.RefValue, dx::Union{Nothing,NamedTuple})
+  x̄[] = merge(map(Returns(nothing), x̄[]), something(dx, (;)))
+  return x̄
+end
 
 """
     @showgrad(x) -> x

@@ -555,6 +555,32 @@ end
     @test Zygote.wrap_chainrules_input([nothing; 4.0]) == [0.0; 4.0] # ChainRules uses the numeric zero where possible
 end
 
+@testset "rules for mutable objects (#1111)" begin
+    mutable struct MutRule; x; end
+    square(p) = p.x^2
+    ChainRulesCore.rrule(::typeof(square), p::MutRule) =
+        p.x^2, Δ -> (NoTangent(), Tangent{MutRule}(x = 2p.x * Δ))
+    half(p) = MutRule(p.x / 2)
+    ChainRulesCore.rrule(::typeof(half), p::MutRule) = MutRule(p.x / 2), Δ -> (NoTangent(), Δ / 2)
+
+    # the gradient given by a rule adds to that of the fields
+    @test gradient(p -> square(p) + p.x, MutRule(3.0)) == ((x = 7.0,),)
+    @test gradient(q -> square(q.a) + 2q.a.x, (a = MutRule(3.0),)) == ((a = (x = 8.0,),),)
+    @test gradient(p -> sum(i -> isodd(i) ? square(p) : p.x, 1:3), MutRule(3.0)) == ((x = 13.0,),)
+    @test gradient(p -> (h = half(p); h.x^2 + h.x + p.x), MutRule(3.0)) == ((x = 3.0,),)
+
+    ref = Ref{Any}((x = 1.0, y = nothing))
+    for t in (Zygote.wrap_chainrules_input(ref), Zygote.z2d(ref, nothing))
+        @test t isa Tangent
+        @test t.x == 1.0
+        @test ChainRulesCore.backing(canonicalize(t)).x == 1.0
+        @test 2t == Tangent{Any}(x = 2.0, y = ZeroTangent())
+        @test Zygote.wrap_chainrules_output(t + t) === ref
+        @test Zygote.wrap_chainrules_output([t]) == [ref]
+    end
+    @test ref[] === (x = 1.0, y = nothing)
+end
+
 @testset "Lazy" begin
     custom_add(x, y) = x + y
     function ChainRulesCore.rrule(::typeof(custom_add), x, y)
