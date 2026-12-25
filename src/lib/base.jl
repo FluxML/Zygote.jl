@@ -40,13 +40,82 @@ end
 
 # Dictionaries
 
-grad_mut(d::AbstractDict) = Dict()
-grad_mut(d::IdDict) = IdDict()
+# The cotangent of `d` in the context, to which one of type `T` for an entry can be added.
+# If it can't hold that type, one with values of type `Any` takes its place.
+function grad_mut(cx::Context, d::AbstractDict{K}, ::Type{T}, n = 0) where {K,T}
+  S = _entry_type(valtype(d), T)
+  grad = get(cache(cx), d, nothing)
+  grad === nothing && return cache(cx)[d] = _dict_cotangent(d, S, n)
+  grad isa _dict_type(d){K,S} && return grad
+  grad isa _dict_type(d){K,Any} && return grad
+  return cache(cx)[d] = _widen!(grad)::_dict_type(d){K,Any}
+end
+
+_dict_type(::AbstractDict) = Dict
+_dict_type(::IdDict) = IdDict
+
+function _dict_cotangent(d::AbstractDict{K}, ::Type{S}, n) where {K,S}
+  grad = _dict_type(d){K,S}()
+  return n > 0 ? sizehint!(grad, n) : grad
+end
+@non_differentiable _dict_cotangent(::Any...)
+
+# Other types than these may contain thunks or have sums of another type (e.g. `OneElement`).
+function _entry_type(::Type{V}, ::Type{T}) where {V,T}
+  S = V <: Number && T <: Number ? promote_type(V, T) : T
+  return isconcretetype(V) && isconcretetype(S) && S <: Union{Number,DenseArray{<:Number}} &&
+    Base.promote_op(accum, S, S) === S ? S : Any
+end
+@non_differentiable _entry_type(::Any...)
+
+# Leaves `grad` empty, as the pullbacks that returned it are not to be counted twice, see `accum`.
+function _widen!(grad::AbstractDict{K}) where K
+  wide = merge!(_dict_type(grad){K,Any}(), grad)
+  empty!(grad)
+  return wide
+end
+@adjoint! _widen!(grad) = _widen!(grad), Δ -> (_accum_dict(__context__, grad, Δ),)
 
 # TODO perhaps look up mutable gradients in `pullback`
 function accum(a::AbstractDict, b::AbstractDict)
   a === b && return a # Mutating case
+  isempty(a) && return b
+  isempty(b) && return a
   return merge(a, b)
+end
+
+# Adds the cotangent `Δ` of the entry `d[k] = v` to that of `d`.
+function _accum_entry(cx, d::AbstractDict, k, v, Δ)
+  accum_param(cx, v, Δ) === nothing && return nothing
+  return _accum_entry!(grad_mut(cx, d, Δ isa Number ? typeof(Δ) : Any), k, Δ)
+end
+function _accum_entry!(grad, k, Δ)
+  grad[k] = accum(get(grad, k, nothing), Δ)
+  return grad
+end
+
+# The same for the cotangents `Δs` of the values in the `collect`ed pairs `ps` of `d`.
+function _accum_pairs(cx, d::AbstractDict, ps, Δs)
+  T = eltype(Δs)
+  Nothing <: T && all(isnothing, Δs) && return nothing
+  return _accum_pairs!(grad_mut(cx, d, Base.nonnothingtype(T), length(ps)), cx, ps, Δs)
+end
+function _accum_pairs!(grad, cx, ps, Δs)
+  for i in eachindex(ps, Δs)
+    (k, v), Δ = ps[i], Δs[i]
+    accum_param(cx, v, Δ) === nothing || _accum_entry!(grad, k, Δ)
+  end
+  return grad
+end
+
+# The same for a cotangent `Δ` of a copy of `d`.
+_accum_dict(cx, d, ::Nothing) = nothing
+function _accum_dict(cx, d::AbstractDict, Δ)
+  grad = grad_mut(cx, d, valtype(Δ))
+  for (k, v) in Δ
+    _accum_entry!(grad, k, v)
+  end
+  return grad
 end
 
 # A dict's gradient is tracked in the context cache keyed by the dict's *identity*
@@ -54,24 +123,12 @@ end
 # cache, so the gradient accumulated against the copy never reaches the original and
 # is silently dropped (issue #1113). Route it back into the original's cache slot.
 @adjoint function deepcopy(d::AbstractDict)
-  deepcopy(d), function (ȳ)
-    ȳ === nothing && return (nothing,)
-    grad = grad_mut(__context__, d)
-    for (k, v) in ȳ
-      grad[k] = accum(get(grad, k, nothing), v)
-    end
-    return (grad,)
-  end
+  deepcopy(d), ȳ -> (_accum_dict(__context__, d, ȳ),)
 end
 
 @_adjoint_keepthunks function getindex(d::AbstractDict, k)
   val = d[k]
-  function dict_getindex_pullback(Δ)
-    accum_param(__context__, val, Δ) === nothing && return
-    grad = grad_mut(__context__, d)
-    grad[k] = accum(get(grad, k, nothing), Δ)
-    return (grad, nothing)
-  end
+  dict_getindex_pullback(Δ) = (_accum_entry(__context__, d, k, val, Δ), nothing)
   val, dict_getindex_pullback
 end
 
@@ -81,12 +138,7 @@ end
 @_adjoint_keepthunks function get(d::AbstractDict, k, default)
   if haskey(d, k)
     val = d[k]
-    return val, function (Δ)
-      accum_param(__context__, val, Δ) === nothing && return
-      grad = grad_mut(__context__, d)
-      grad[k] = accum(get(grad, k, nothing), Δ)
-      return (grad, nothing, nothing)
-    end
+    return val, Δ -> (_accum_entry(__context__, d, k, val, Δ), nothing, nothing)
   else
     return default, Δ -> (nothing, nothing, Δ)
   end
@@ -98,12 +150,7 @@ end
 @_adjoint_keepthunks function get(default::Base.Callable, d::AbstractDict, k)
   if haskey(d, k)
     val = d[k]
-    return val, function (Δ)
-      accum_param(__context__, val, Δ) === nothing && return
-      grad = grad_mut(__context__, d)
-      grad[k] = accum(get(grad, k, nothing), Δ)
-      return (nothing, grad, nothing)
-    end
+    return val, Δ -> (nothing, _accum_entry(__context__, d, k, val, Δ), nothing)
   else
     y, back = _pullback(__context__, default)
     return y, Δ -> (back(Δ)[1], nothing, nothing)
@@ -112,25 +159,9 @@ end
 
 @adjoint! function setindex!(d::AbstractDict, v, k)
   setindex!(d, v, k), function (_)
-    Δ = get(grad_mut(__context__, d), k, nothing)
-    delete!(grad_mut(__context__, d), k)
-    (nothing, Δ, nothing)
+    grad = get(cache(__context__), d, nothing)
+    (nothing, grad === nothing ? nothing : pop!(grad, k, nothing), nothing)
   end
-end
-
-# Adds the cotangents `dps` of the `collect`ed pairs `ps` of `d` to that of `d`, as `getindex` does.
-function _accum_pairs(cx, d::AbstractDict, ps, dps)
-  all(isnothing, dps) && return nothing
-  return _accum_pairs!(grad_mut(cx, d), cx, ps, dps)
-end
-function _accum_pairs!(grad, cx, ps, dps)
-  for i in eachindex(ps, dps)
-    dps[i] === nothing && continue
-    (k, v), (_, dv) = ps[i], dps[i]
-    accum_param(cx, v, dv) === nothing && continue
-    grad[k] = accum(get(grad, k, nothing), dv)
-  end
-  return grad
 end
 
 # This rule behaves much like the getindex adjoint,
@@ -140,11 +171,7 @@ function _pullback(cx::AContext, ::typeof(iterate), d::Union{Dict,IdDict}, i...)
   function dict_iterate_pullback(Δ)
     (iter === nothing || Δ === nothing) && return
     k, v = iter[1]
-    _, dv = Δ[1]
-    accum_param(cx, v, dv) === nothing && return
-    grad = grad_mut(cx, d)
-    grad[k] = accum(get(grad, k, nothing), dv)
-    return (nothing, grad, nothing)
+    return (nothing, _accum_entry(cx, d, k, v, Δ[1][2]), nothing)
   end
   return iter, dict_iterate_pullback
 end
@@ -167,11 +194,7 @@ function _pullback(cx::AContext, ::typeof(iterate), vi::Base.ValueIterator{<:Dic
   k = iter === nothing ? nothing : iterate(vi.dict, i)[1][1]
   function values_iterate_pullback(Δ)
     (iter === nothing || Δ === nothing) && return
-    v, dv = iter[1], Δ[1]
-    accum_param(cx, v, dv) === nothing && return
-    grad = grad_mut(cx, vi.dict)
-    grad[k] = accum(get(grad, k, nothing), dv)
-    return (nothing, (; dict = grad), nothing)
+    return (nothing, _values_cotangent(_accum_entry(cx, vi.dict, k, iter[1], Δ[1])), nothing)
   end
   return iter, values_iterate_pullback
 end

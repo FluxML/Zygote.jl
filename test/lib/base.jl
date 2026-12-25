@@ -123,4 +123,32 @@
         nested(x) = sum(gradient(d -> sum([sum(abs2, v) for (_, v) in d]), build(x))[1][2])
         @test gradient(nested, x)[1] ≈ [0, 4x[2] + 2, 0]
     end
+
+    @testset "Dict gradient types" begin
+        d = Dict(:a => 2.0, :b => 3.0)
+        sumsquares(d) = sum([v^2 for v in values(d)])
+        g = @inferred Tuple{Dict{Symbol,Any}} gradient(sumsquares, d)
+        @test g[1] isa Dict{Symbol,Float64}
+        @test gradient(d -> d[:a] * d[:b] + sumsquares(d), d)[1] isa Dict{Symbol,Float64}
+        @test gradient(d -> (s = 0.0; for (_, v) in d; s += v^2; end; s), d)[1] isa Dict{Symbol,Float64}
+        @test gradient(sumsquares, IdDict(d))[1] isa IdDict{Symbol,Float64}
+        @test gradient(d -> d[1] + d[1], Dict(1 => true)) == (Dict(1 => 2),)
+
+        # Cotangents of several types for the entries, here arrays and thunks
+        W, x = [1.0 2.0; 3.0 4.0], [0.5, 0.7]
+        darr = Dict(1 => x, 2 => 2x)
+        sumabs2(d) = sum([sum(v .^ 2) for v in values(d)])
+        @test gradient(sumabs2, darr)[1] isa Dict{Int,Vector{Float64}}
+        mixed(d) = sumabs2(d) + sum(W * d[1]) + sumabs2(d)
+        @test gradient(mixed, darr) == (Dict(1 => 4x + [4, 6], 2 => 8x),)
+        nested(x) = sum(abs2, gradient(mixed, Dict(1 => x, 2 => 2x))[1][1])
+        @test gradient(nested, x)[1] ≈ 8 .* (4x + [4, 6])
+
+        # The dictionary first returned is left empty when another one takes its place
+        cx = Zygote.Context()
+        g1 = Zygote._accum_entry(cx, d, :a, 2.0, 1.0)
+        g2 = Zygote._accum_entry(cx, d, :a, 2.0, 1.0im)
+        @test g2 == Dict(:a => 1 + 1im)
+        @test Zygote.accum(g1, g2) === g2 === Zygote.accum(g2, g1)
+    end
 end

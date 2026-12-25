@@ -29,7 +29,7 @@ end
 
 @adjoint function collect(d::Dict)
   ps = collect(d)
-  collect_dict_pullback(Δ) = (_accum_pairs(__context__, d, ps, Δ),)
+  collect_dict_pullback(Δ) = (_accum_pairs(__context__, d, ps, map(last_or_nothing, Δ)),)
   ps, collect_dict_pullback
 end
 
@@ -375,10 +375,15 @@ function _pullback(cx::AContext, ::typeof(collect), g::Base.Generator)
 
   function collect_pullback(ȳ)
     f̄, x̄ = map_pullback(ȳ)
-    (nothing, (f = f̄, iter = restore(x̄)),)
+    _generator_cotangent(f̄, restore(x̄))
   end
   y, collect_pullback ∘ unthunk_tangent
 end
+
+# Functions, for the type of a dictionary's cotangent, a `Union`, to be split in inference.
+_generator_cotangent(f̄, x̄) = (nothing, (f = f̄, iter = x̄))
+_values_cotangent(::Nothing) = nothing
+_values_cotangent(d̄) = (; dict = d̄)
 
 # Collects what `map` is not defined for, or does not map to an array of (value, pullback) pairs.
 # The second output gives the cotangent of `x` from that of the array.
@@ -388,13 +393,13 @@ _mappable(cx, x::Union{LinearAlgebra.AdjOrTransAbsVec,SparseArrays.AbstractSpars
 _mappable(cx, x::Number) = collect(x), only
 _mappable(cx, x::Base.KeySet) = collect(x), Returns(nothing)  # we don't compute gradients with respect to keys
 function _mappable(cx, x::Base.ValueIterator)
-  _, restore = _mappable(cx, x.dict)
-  return collect(x), dx -> (dict = restore(map(d -> (first = nothing, second = d), dx)),)
+  ps = collect(x.dict)
+  return map(last, ps), dx -> _values_cotangent(_accum_pairs(cx, x.dict, ps, dx))
 end
 _mappable(cx, x::Union{AbstractSet,AbstractString}) = collect(x), dx -> dx isa AbstractArray{Nothing} ? nothing : dx
 function _mappable(cx, x::AbstractDict)
   ps = collect(x)
-  return ps, dx -> _accum_pairs(cx, x, ps, dx)
+  return ps, dx -> _accum_pairs(cx, x, ps, map(last_or_nothing, dx))
 end
 function _mappable(cx, x::Base.Pairs)
   data = getfield(x, :data)
