@@ -462,6 +462,11 @@ const DualConstants = Union{typeof.((floor, ceil, round, trunc, sign, zero, one)
   rule = rrule(ZygoteRuleConfig(), f, map(_strip_dual, args)...)
   return rule === nothing || !(first(rule) isa Number) ? f(args...) : _rule_dual(rule..., args)
 end
+# The gradient of a pullback calls it within itself. Julia 1.10 would stop inferring there, which
+# fails to compile in a GPU kernel (#1827).
+for m in methods(_dual_call)
+  m.recursion_relation = (@nospecialize args...) -> true
+end
 
 @inline _rule_dual(y::Bool, back, args) = y
 @inline _rule_dual(y::Real, back, args) = _with_partials(y, _rule_partials(back(one(y)), args))
