@@ -239,12 +239,19 @@ function cache_code!(T, world, code)
   return code
 end
 
+# `meta(T)` with code that can be rewritten. A method that has been interpreted, as those of JLLs are,
+# keeps its code uncompressed, and `meta` returns that very object (#1831).
+function meta_copy(T; kw...)
+  m = meta(T; kw...)
+  return m === nothing ? nothing : IRTools.Meta(m.method, m.instance, copy(m.code), m.nargs, m.sparams)
+end
+
 # `copy(::IR)` shares the expressions, which the passes after `stacks!` rewrite in place.
 copy_ir(ir::IR, meta) = (ir = copy(IRTools.prewalk(identity, ir)); IR(ir.defs, ir.blocks, ir.lines, meta))
 
 # `meta` and one of the two pieces of IR (`:forward` or `:backward`) for `T`, to be modified freely.
 function _generate_pullback_via_decomposition(T, world, side::Symbol)
-  (m = meta(T; world)) === nothing && return
+  (m = meta_copy(T; world)) === nothing && return
   entry = cached_decomposition(T, world)
   if entry === nothing
     va = varargs(m.method, length(T.parameters))
