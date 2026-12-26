@@ -438,13 +438,15 @@ end
 _ndims(::Base.HasShape{d}) where {d} = d
 _ndims(x) = Base.IteratorSize(x) isa Base.HasShape ? _ndims(Base.IteratorSize(x)) : 1
 
+_has_nothing(x) = x === nothing || (x isa Union{Tuple,NamedTuple} && any(_has_nothing, x))
+
 function productfunc(xs, dy)
   ndim = map(Zygote._ndims, xs)
   cdim = cumsum((1, ndim[begin:end-1]...))
   getters = ntuple(n -> StaticGetter{n}(), length(xs))
   map(xs, cdim, getters) do x, cd, getter
     dyn = getter(first(dy))
-    if !isconcretetype(eltype(dy)) && !(dyn isa Number)
+    if !isconcretetype(eltype(dy)) && _has_nothing(dyn)
       dyn = mapreduce(getter, accum, dy) # other elements can use `x`, or other parts of it
     end
     dyn === nothing && return nothing
