@@ -1,6 +1,7 @@
 using Zygote, Test, LinearAlgebra
 import Random
-using ChainRulesCore: @non_differentiable
+using ChainRulesCore: @non_differentiable, NoTangent
+import ChainRulesCore
 using Zygote: Params, gradient, forwarddiff
 using FillArrays: Fill
 using Zygote.IRTools: IR, argument!, xcall, return!
@@ -37,6 +38,35 @@ using Zygote.IRTools: IR, argument!, xcall, return!
         @test last(back_cp(1.0)) == dx
         @test last(back_cp(1.0)) == dx
         @test rand() == after
+    end
+
+    @testset "checkpointed differentiates its forward pass (#1796)" begin
+        # as `NNlib.within_gradient`, which Flux layers in automatic mode go by
+        in_gradient(x) = false
+        ChainRulesCore.rrule(::typeof(in_gradient), x) = true, _ -> (NoTangent(), NoTangent())
+
+        seen = Bool[]
+        function g(x)
+            w = in_gradient(x)
+            ChainRulesCore.ignore_derivatives(() -> push!(seen, w))
+            return sum(x)
+        end
+        gradient(x -> Zygote.checkpointed(g, x), [1.0])
+        @test seen == [true, true]
+
+        # a dropout in automatic mode: the value and the gradient are those of the same function
+        drop(x) = in_gradient(x) ? x .* (rand(length(x)) .> 0.5) .* 2 : x
+        x = collect(1.0:8.0)
+        Random.seed!(1)
+        r = withgradient(x -> sum(abs2, drop(x)), x)
+        Random.seed!(1)
+        r_cp = withgradient(x -> sum(abs2, Zygote.checkpointed(drop, x)), x)
+        @test r.val != sum(abs2, x)
+        @test r_cp.val == r.val
+        @test r_cp.grad == r.grad
+
+        # outside of a gradient it is the call itself
+        @test Zygote.checkpointed(drop, x) == x
     end
 
     @testset "higher-order checkpointed random draws" begin

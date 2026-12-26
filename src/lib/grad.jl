@@ -15,6 +15,11 @@ intermediate results from the forward pass of `f` will not be stored. Instead th
 pass will be repeated, when computing the derivative.
 This saves memory at the cost of increasing execution time.
 
+The forward pass is differentiated too, and its pullback dropped, so that code which asks
+whether it is being differentiated, as `NNlib.within_gradient` and the layers of Flux in
+automatic mode (`Dropout`, `BatchNorm`) do, gets the same answer in both passes: the value
+and the gradient are those of the same function.
+
 Recomputation starts from the forward pass's state of `Random.default_rng()` and, when CUDA
 is loaded and functional, `CUDA.default_rng()` on the active device. These generators resume
 from their pre-recomputation state afterward.
@@ -22,6 +27,8 @@ from their pre-recomputation state afterward.
 !!! warning
     Other side effects can give incorrect results. This includes draws from independent
     RNGs, cuRAND-backed calls such as `CUDA.rand(Float32, ...)`, and draws on other devices.
+    They also happen twice, as the update of the running statistics of a `BatchNorm` in
+    training mode.
 """
 checkpointed(f, xs...) = f(xs...)
 
@@ -56,7 +63,8 @@ end
 
 function Zygote._pullback(ctx::Zygote.AContext, ::typeof(checkpointed), f, xs...)
     rng_state = _checkpoint_rng_state()
-    y = f(xs...)
+    # differentiated, as the recomputation is, and the intermediates freed with the pullback
+    y, _ = Zygote._pullback(ctx, f, xs...)
     function pullback_checkpointed(Δy)
         _, pb = _with_checkpoint_rng(() -> Zygote._pullback(ctx, f, xs...), rng_state)
         return (nothing, pb(Δy)...)
