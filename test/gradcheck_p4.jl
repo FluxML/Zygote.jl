@@ -453,6 +453,10 @@ end
   @test gradient([1.0, 2.0], [3.0, 4.0]) do a, b
     sum([y > 3 ? first(p) * y : y for p in zip(a, a), y in b])
   end == ([4.0, 4.0], [2.0, 3.0])
+  # and elements use different parts of one iterator
+  @test gradient([1.0, 2.0], [3.0, 4.0]) do a, b
+    sum([y > 3 ? first(p) * y : last(p) * y for p in zip(a, a), y in b])
+  end == ([7.0, 7.0], [3.0, 3.0])
 end
 
 # https://github.com/FluxML/Zygote.jl/issues/804

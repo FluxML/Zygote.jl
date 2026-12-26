@@ -438,20 +438,15 @@ end
 _ndims(::Base.HasShape{d}) where {d} = d
 _ndims(x) = Base.IteratorSize(x) isa Base.HasShape ? _ndims(Base.IteratorSize(x)) : 1
 
-# The first cotangent that isn't `nothing`, as elements that aren't used have cotangent `nothing`.
-function _first_cotangent(getter, dy)
-  d = getter(first(dy))
-  d === nothing || return d
-  i = findfirst(d -> getter(d) !== nothing, dy)
-  return i === nothing ? nothing : getter(dy[i])
-end
-
 function productfunc(xs, dy)
   ndim = map(Zygote._ndims, xs)
   cdim = cumsum((1, ndim[begin:end-1]...))
   getters = ntuple(n -> StaticGetter{n}(), length(xs))
   map(xs, cdim, getters) do x, cd, getter
-    dyn = _first_cotangent(getter, dy)
+    dyn = getter(first(dy))
+    if !isconcretetype(eltype(dy)) && !(dyn isa Number)
+      dyn = mapreduce(getter, accum, dy) # other elements can use `x`, or other parts of it
+    end
     dyn === nothing && return nothing
     nd = _ndims(x)
     dims = nd == 0 ? (:) : ntuple(i -> i<cd ? i : i+nd, Val(ndims(dy)-nd))
