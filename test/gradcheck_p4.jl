@@ -438,6 +438,25 @@ end
 
   # from https://github.com/FluxML/Zygote.jl/pull/785#issuecomment-740562889
   @test gradient(A -> sum([A[i,j] for i in 1:3, j in 1:3]), ones(3,3)) == (ones(3,3),)
+
+  # The first element doesn't use every iterator, https://github.com/FluxML/Zygote.jl/issues/1590
+  @test gradient([-1.0, 2.0], [3.0, 4.0]) do a, b
+    sum([x > 0 ? x*y : x for x in a, y in b])
+  end == ([2.0, 7.0], [2.0, 2.0])
+  @test gradient([1.0, 5.0], [0.0, 6.0]) do a, b
+    sum(x*y for x in a, y in b if y > x)
+  end == ([6.0, 6.0], [0.0, 6.0])
+  @test gradient([0.0, 0.0]) do a
+    N = length(a)
+    reduce(+, i for i in 1:N, j in 1:N if j > i)
+  end == (nothing,)
+  @test gradient([1.0, 2.0], [3.0, 4.0]) do a, b
+    sum([y > 3 ? first(p) * y : y for p in zip(a, a), y in b])
+  end == ([4.0, 4.0], [2.0, 3.0])
+  # and elements use different parts of one iterator
+  @test gradient([1.0, 2.0], [3.0, 4.0]) do a, b
+    sum([y > 3 ? first(p) * y : last(p) * y for p in zip(a, a), y in b])
+  end == ([7.0, 7.0], [3.0, 3.0])
 end
 
 # https://github.com/FluxML/Zygote.jl/issues/804
