@@ -242,9 +242,35 @@ end
 # `copy(::IR)` shares the expressions, which the passes after `stacks!` rewrite in place.
 copy_ir(ir::IR, meta) = (ir = copy(IRTools.prewalk(identity, ir)); IR(ir.defs, ir.blocks, ir.lines, meta))
 
+function _method_worlds(@nospecialize(T), world::UInt)
+  minw = Ref{UInt}(typemin(UInt))
+  maxw = Ref{UInt}(typemax(UInt))
+  Base._methods_by_ftype(T, nothing, -1, world, false, minw, maxw, Ptr{Int32}(C_NULL))
+  return minw[], maxw[]
+end
+
+function edge!(m::IRTools.Meta, edge)
+  m.code.edges === nothing && (m.code.edges = Any[])
+  if m.code.edges isa Core.SimpleVector
+    m.code.edges = Core.svec(m.code.edges..., edge)
+  else
+    push!(m.code.edges, edge)
+  end
+  return
+end
+
+function _bound_meta!(m, @nospecialize(T), world::UInt)
+  minw, maxw = _method_worlds(T, world)
+  m.code.min_world = max(m.code.min_world, minw)
+  m.code.max_world = min(m.code.max_world, maxw)
+  edge!(m, m.instance)
+  return m
+end
+
 # `meta` and one of the two pieces of IR (`:forward` or `:backward`) for `T`, to be modified freely.
 function _generate_pullback_via_decomposition(T, world, side::Symbol)
   (m = meta(T; world)) === nothing && return
+  _bound_meta!(m, T, world)
   entry = cached_decomposition(T, world)
   if entry === nothing
     va = varargs(m.method, length(T.parameters))
