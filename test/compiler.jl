@@ -851,3 +851,12 @@ end
   @test gradient(swaps, ones(2), ones(3), 2) == (2ones(2), 2ones(3), nothing)
   @test gradient(swaps, ones(2), ones(3), 3) == (3ones(2), ones(3), nothing)
 end
+
+@eval _wage1833(x) = 3x
+const _wage1833_world = Base.get_world_counter()
+@eval _wage1833(x) = 5x
+
+@testset "world age redefinition (#1833)" begin
+  @test Base.invoke_in_world(_wage1833_world, Zygote.gradient, _wage1833, 1.0) == (3.0,)
+  @test Zygote.gradient(_wage1833, 1.0) == (5.0,)
+end

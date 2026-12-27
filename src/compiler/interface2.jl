@@ -5,15 +5,7 @@ ignore_sig(T) = all(T -> T <: Type, T.parameters)
 constant_call(ctx, f, args) = ctx <: Context{false} && Base.issingletontype(f) &&
                               !isempty(args) && all(T -> T <: Type, args)
 
-function edge!(m::IRTools.Meta, edge)
-  m.code.edges === nothing && (m.code.edges = Any[])
-  if m.code.edges isa Core.SimpleVector
-    m.code.edges = Core.svec(m.code.edges..., edge)
-  else
-    push!(m.code.edges, edge)
-  end
-  return
-end
+
 
 # Qualified names are absent from the original method's global references. Both passes
 # depend on them, since a binding change can also change the pullback record layout.
@@ -55,7 +47,9 @@ function _generate_pullback(@nospecialize(ctx), world, @nospecialize(f), @nospec
       return :($chain_rrule_f(ZygoteRuleConfig(ctx), f, args...))
     end
     # Bypass only generic rules. A later custom rule must invalidate this choice.
-    m = IRTools.meta(Tuple{typeof(impl), ctx, f, args...}; world)
+    implT = Tuple{typeof(impl), ctx, f, args...}
+    m = IRTools.meta(implT; world)
+    _bound_meta!(m, implT, world)
     foreach(e -> edge!(m, e), cr_edges)
     return m.code
   end
