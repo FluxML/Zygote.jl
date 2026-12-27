@@ -538,6 +538,9 @@ _dual_valtype(::Type{Complex{Dual{BroadcastTag,V,N}}}) where {V,N} = Complex{V}
 
 # An infinite cotangent of a component doesn't spoil the gradient of the arguments that it doesn't depend on.
 @inline _times_partial(ȳ1, p) = isfinite(ȳ1) ? ȳ1 * p : _pow_grad(ȳ1, p)
+# For plain floats, a select on the partial is as fast as the product (#1848). `Dual`s keep the
+# method above: nested AD needs `_pow_grad`'s condition.
+@inline _times_partial(ȳ1::Base.IEEEFloat, p::Base.IEEEFloat) = (dx = ȳ1 * p; ifelse(iszero(p), zero(dx), dx))
 
 # Forward mode also differentiates w.r.t. the floating-point fields of `f` (e.g. variables
 # captured by a closure), which the GPU path has no other way to reach (#1701), also when
