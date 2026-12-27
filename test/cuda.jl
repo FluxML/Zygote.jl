@@ -378,6 +378,15 @@ end
   @test gradient(s -> sum(mul.(cu(F), s)), 2f0)[1] ≈ sum(F)
 end
 
+@testset "infinite cotangents meet zero derivatives in broadcasts (#1843)" begin
+  x, w, m = cu(Float32[-1, 4]), cu(Float32[1, 1]), cu([false, true])
+  @test collect(gradient(x -> sum(abs2, ifelse.(m, x, -Inf32)), x)[1]) == [0, 8]
+  # two array arguments take the `_lane_partials` path
+  dx, dw = gradient((x, w) -> sum(abs2, ifelse.(m, x .* w, -Inf32)), x, w)
+  @test collect(dx) == [0, 8]
+  @test collect(dw) == [0, 32]
+end
+
 @testset "second-order GPU broadcasts (#1827)" begin
   f(x, y) = x * y + 1
   loss(x, y) = sum(abs2, f.(x, y))

@@ -538,6 +538,9 @@ _dual_valtype(::Type{Complex{Dual{BroadcastTag,V,N}}}) where {V,N} = Complex{V}
 
 # An infinite cotangent of a component doesn't spoil the gradient of the arguments that it doesn't depend on.
 @inline _times_partial(ȳ1, p) = isfinite(ȳ1) ? ȳ1 * p : _pow_grad(ȳ1, p)
+# For plain floats, a select on the partial is as fast as the product (#1848). `Dual`s keep the
+# method above: nested AD needs `_pow_grad`'s condition.
+@inline _times_partial(ȳ1::Base.IEEEFloat, p::Base.IEEEFloat) = (dx = ȳ1 * p; ifelse(iszero(p), zero(dx), dx))
 
 # Forward mode also differentiates w.r.t. the floating-point fields of `f` (e.g. variables
 # captured by a closure), which the GPU path has no other way to reach (#1701), also when
@@ -911,7 +914,7 @@ end
   y = broadcast(x -> value(x), out)
   function bc_fwd_back(ȳ)
     dargs = map(args, ntuple(identity, valN)) do x, i
-      lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((y1, o1) -> y1 * partials(o1,i), ȳ, out)))
+      lazy_cotangent(x, ȳ, () -> unbroadcast(x, broadcast((y1, o1) -> _times_partial(y1, partials(o1,i)), ȳ, out)))
     end
     (nothing, nothing, dargs...) # nothings for broadcasted & f
   end
@@ -967,7 +970,7 @@ function _lane_partials(df, ȳ, args, ::Val{Lnd}) where {Lnd}
   k = CartesianIndices((ntuple(_ -> 1, Val(nd))..., length(L)))
   function lane(k, y1, xs...)
     o = df(xs...)
-    return y1 * _select(map(i -> partials(o, i), L), k[nd + 1])
+    return _times_partial(y1, _select(map(i -> partials(o, i), L), k[nd + 1]))
   end
   return _deferred_cotangent(() -> broadcast(lane, k, ȳ, args...), false)
 end
@@ -976,7 +979,7 @@ end
 @inline _select(t::Tuple{Any}, k) = t[1]
 @inline _select(t::Tuple, k) = ifelse(k == 1, first(t), _select(Base.tail(t), k - 1))
 
-_arg_partials(::Nothing, ::Nothing, df, ȳ, args, i) = broadcast((y1, xs...) -> y1 * partials(df(xs...), i), ȳ, args...)
+_arg_partials(::Nothing, ::Nothing, df, ȳ, args, i) = broadcast((y1, xs...) -> _times_partial(y1, partials(df(xs...), i)), ȳ, args...)
 function _arg_partials(ps, ::Val{Lnd}, df, ȳ, args, i) where {Lnd}
   L, nd = Lnd
   j = findfirst(==(i), L)

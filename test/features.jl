@@ -1213,6 +1213,13 @@ end
   @inferred pb(MyFloat64[1., 1., 1.])
 end
 
+@testset "infinite cotangents meet zero derivatives in broadcasts (#1843)" begin
+  x, m = [-1.0, 4.0], [false, true]
+  @test gradient(x -> sum(sqrt.(max.(x, 0.0))), x) == ([0.0, 0.25],)
+  @test gradient(x -> sum(log.(max.(x, 0.0))), x) == ([0.0, 0.25],)
+  @test gradient(x -> sum(abs2, ifelse.(m, x, -Inf)), x) == ([0.0, 8.0],)
+end
+
 @testset "inferred gradients of broadcasts with several arguments" begin  # 1825
   f(x, y) = x * y + 1
   x, y, z, m = [1f0, 2f0], [3f0, 4f0], ComplexF32[1im, 2], [true, false]
