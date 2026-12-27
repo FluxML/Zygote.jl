@@ -145,4 +145,29 @@ end
     end
 
     @test gradient(threads2, [1, 2, 3, 4]) == ([1, 1, 1, 1],)
+
+    # Reductions and broadcasts over tasks gave `nothing`, as the cotangent of each task did (#1836)
+    spawned(a) = [@spawn(a * x) for x in 1.0:3.0]
+    @test gradient(a -> sum(map(fetch, spawned(a))), 2.0) == (6.0,)
+    @test gradient(a -> sum(fetch.(spawned(a))), 2.0) == (6.0,)
+    @test gradient(a -> sum(fetch, spawned(a)), 2.0) == (6.0,)
+    @test gradient(a -> sum(fetch(t) for t in spawned(a)), 2.0) == (6.0,)
+    @test gradient(a -> sum(fetch.([@async(a^2 * x) for x in 1:2])), 2.0) == (12.0,)
+    @test gradient(a -> sum(fetch.((@spawn(a), @spawn(2a)))), 2.0) == (3.0,)
+    @test gradient(a -> sum(fetch.(spawned(a)) .+ [1.0 2.0]), 2.0) == (12.0,)
+    @test gradient(a -> fetch(@spawn sum(fetch.(spawned(a)))), 2.0) == (6.0,)
+    @test gradient(a -> (local ts; @sync(ts = spawned(a)); sum(fetch.(ts))), 2.0) == (6.0,)
+    function waited(a)
+      ch = Channel(Inf)
+      ts = [@async(put!(ch, a * x)) for x in 1.0:3.0]
+      foreach(wait, ts)
+      return take!(ch) + take!(ch) + take!(ch)
+    end
+    @test gradient(waited, 2.0) == (6.0,)
+
+    # A task fetched twice, or waited on and then fetched: the second gave a `MethodError`
+    @test gradient(a -> (ts = spawned(a); sum(fetch.(ts)) + sum(fetch.(ts))), 2.0) == (12.0,)
+    @test gradient(a -> (t = @spawn(a^2); fetch(t) + fetch(t)), 2.0) == (8.0,)
+    @test gradient(a -> (t = @spawn(a^2); wait(t); fetch(t)), 2.0) == (4.0,)
+    @test gradient(a -> (local t; @sync(t = @spawn(a^2)); fetch(t)), 2.0) == (4.0,)
 end

@@ -220,30 +220,45 @@ end
 
 # Build each `Task` around its final closure: since Julia 1.14 a task caches a
 # specialization of its code at construction, so `t.code` must not be replaced.
+# The cache holds the pullback of the task's code, and the backward tasks that run it.
 @adjoint! function Task(f)
   local t
   t = Task() do
     y, back = _pullback(__context__, f)
-    cache(__context__)[t] = back
+    cache(__context__)[t] = (back, Task[])
     return y
   end
-  t, _ -> fetch(cache(__context__)[t])
+  t, function (_)
+    _, backward = cache(__context__)[t]
+    isempty(backward) ? nothing : foldl(accum, map(fetch, backward))
+  end
 end
 
+# Starts the backward pass of `t` at once, so that the backward passes of several tasks run
+# in parallel. A task fetched twice runs it twice, and the results are added up. `wait` and
+# `@sync` give no cotangent: once a backward task runs, they have nothing to add.
 function runadjoint(cx, t, ȳ = nothing)
-  back = cache(cx)[t]
+  back, backward = cache(cx)[t]
+  ȳ === nothing && !isempty(backward) && return
   t̄ = Task(() -> back(ȳ))
   t̄.sticky = t.sticky
-  cache(cx)[t] = t̄
+  push!(backward, t̄)
   schedule(t̄)
 end
 
+# The cotangent of a task that was waited on or fetched. It carries nothing, since the
+# gradient of the task's code reaches its inputs through the pullback of `Task` above. But
+# it must not be `nothing`: the pullbacks of a broadcast, of `sum(f, xs)` or of a
+# comprehension over many tasks would then skip that pullback, and drop the gradient (#1836).
+struct TaskCotangent end
+accum(::TaskCotangent, ::TaskCotangent) = TaskCotangent()
+
 @adjoint! function wait(t::Task)
-  wait(t), _ -> (runadjoint(__context__, t); nothing)
+  wait(t), _ -> (runadjoint(__context__, t); (TaskCotangent(),))
 end
 
 @adjoint! function fetch(t::Task)
-  fetch(t), ȳ -> (runadjoint(__context__, t, ȳ); nothing)
+  fetch(t), ȳ -> (runadjoint(__context__, t, ȳ); (TaskCotangent(),))
 end
 
 @adjoint! function Base.sync_end(refs)
