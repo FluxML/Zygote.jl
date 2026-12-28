@@ -69,6 +69,19 @@ using Zygote.IRTools: IR, argument!, xcall, return!
         @test Zygote.checkpointed(drop, x) == x
     end
 
+    @testset "checkpointed keeps nothing from its forward pass" begin
+        mutable struct CheckpointBox
+            a
+        end
+        blk(x) = (b = CheckpointBox(x .* 2); r = Ref(b.a .+ 1); sum(r[]))
+        ctx = Zygote.Context()
+        y, back = Zygote._pullback(ctx, Zygote.checkpointed, blk, [1.0, 2.0])
+        @test ctx.cache === nothing
+        @test y == 8.0
+        @test ChainRulesCore.unthunk(back(1.0)[end]) == [2.0, 2.0]
+        @test gradient(x -> Zygote.checkpointed(blk, x), [1.0, 2.0]) == ([2.0, 2.0],)
+    end
+
     @testset "higher-order checkpointed random draws" begin
         cubic(x) = Zygote.checkpointed(y -> rand() * y^3, x)
         Random.seed!(1)

@@ -61,10 +61,16 @@ function _pullback(ctx::AContext, ::typeof(_with_checkpoint_rng), f, state)
     return y, replay_pullback
 end
 
+# A context for the forward pass, whose pullback is thrown away. It must not be the
+# gradient's own, or mutable objects made in `f` stay alive in its cache until the end.
+_forward_context(::Context{I}) where {I} = Context{I}(nothing)
+_forward_context(ctx) = ctx
+@non_differentiable _forward_context(::Any)
+
 function Zygote._pullback(ctx::Zygote.AContext, ::typeof(checkpointed), f, xs...)
     rng_state = _checkpoint_rng_state()
     # differentiated, as the recomputation is, and the intermediates freed with the pullback
-    y, _ = Zygote._pullback(ctx, f, xs...)
+    y, _ = Zygote._pullback(_forward_context(ctx), f, xs...)
     function pullback_checkpointed(Δy)
         _, pb = _with_checkpoint_rng(() -> Zygote._pullback(ctx, f, xs...), rng_state)
         return (nothing, pb(Δy)...)
