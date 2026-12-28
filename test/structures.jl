@@ -170,4 +170,26 @@ end
     @test gradient(a -> (t = @spawn(a^2); fetch(t) + fetch(t)), 2.0) == (8.0,)
     @test gradient(a -> (t = @spawn(a^2); wait(t); fetch(t)), 2.0) == (4.0,)
     @test gradient(a -> (local t; @sync(t = @spawn(a^2)); fetch(t)), 2.0) == (4.0,)
+
+    # The pullback of a task runs once, whatever the order of `fetch` and `wait`. The `put!`
+    # pullback takes the gradient out of a channel, so a second run would hang.
+    function putfetched(a, order)
+      ch = Channel(Inf)
+      local y
+      if order == :sync
+        @sync begin
+          t = @spawn (put!(ch, a); 2a)
+          y = fetch(t)
+        end
+      else
+        t = @spawn (put!(ch, a); 2a)
+        order == :wait_fetch && wait(t)
+        y = order == :fetch_twice ? (fetch(t) + fetch(t)) / 2 : fetch(t)
+        order == :fetch_wait && wait(t)
+      end
+      return y + take!(ch)
+    end
+    @testset "$order" for order in (:sync, :fetch_wait, :wait_fetch, :fetch_twice)
+      @test gradient(a -> putfetched(a, order), 2.0) == (3.0,)
+    end
 end
