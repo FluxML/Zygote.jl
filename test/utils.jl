@@ -23,6 +23,40 @@ end
   @test hvp(_ -> 1.0, x, v) === nothing
 end
 
+# https://github.com/FluxML/Zygote.jl/issues/1794
+@testset "differentiating hvp" begin
+  f(x) = sum(abs2, x) * x[1]
+  x, v = [1.0, 2.0, 3.0], [0.5, -1.0, 2.0]
+  y, back = Zygote.pullback(x -> hvp(f, x, v), x)
+  @test y isa Vector{Float64}
+  @test y ≈ [11.0, 0.0, 7.0]
+  @test back(ones(3))[1] ≈ [5.0, -1.0, 5.0]
+  @test gradient(v -> sum(hvp(f, x, v)), v)[1] ≈ [16.0, 6.0, 8.0]
+  @test gradient(x -> sum(hvp(x -> x[1]^2 * x[2], x, [1.0, 0.0])), [1.0, 2.0])[1] ≈ [2.0, 2.0]
+  @test gradient(x -> hvp(x -> x^3, x, 1.0), 2.0)[1] ≈ 6.0
+  _, back = Zygote.pullback(hvp, f, x, v)
+  @test back(nothing) === nothing
+
+  # a cotangent other than ones, against ForwardDiff over `hvp`
+  g(x) = sum(tanh.(x) .* x .^ 2) + prod(x)
+  x, v, w = [0.3, -1.2, 0.8, 0.5], [1.0, 0.4, -0.7, 2.0], [-0.6, 1.5, 0.2, 0.9]
+  _, ∂x, ∂v = Zygote.pullback(hvp, g, x, v)[2](w)
+  @test ∂x ≈ ForwardDiff.gradient(x -> w' * hvp(g, x, v), x)
+  @test ∂v ≈ ForwardDiff.gradient(v -> w' * hvp(g, x, v), v)
+
+  # what `f` closes over, such as the weights of a model
+  W, x, v = [0.5 -1.0 0.3; 0.2 0.8 -0.4; -0.7 0.1 0.6], [0.4, -0.3, 1.1], [1.0, 2.0, -0.5]
+  loss(W) = sum(abs2, hvp(x -> sum(tanh.(W * x)), x, v))
+  @test gradient(loss, W)[1] ≈ ForwardDiff.gradient(loss, W)
+
+  # tuples
+  t = gradient(t -> sum(hvp(((a, b),) -> a^2 * b^3, t, (1.0, 2.0))), (1.0, 2.0))[1]
+  @test collect(t) ≈ ForwardDiff.gradient(a -> sum(hvp(((a, b),) -> a^2 * b^3, (a[1], a[2]), (1.0, 2.0))), [1.0, 2.0])
+
+  p = [1.0, 2.0]
+  @test_throws ErrorException gradient(() -> sum(hvp(z -> sum(p .* z .^ 3), [1.0, 1.0], [1.0, 0.0])), Params([p]))
+end
+
 @testset "diagonal hessian" begin
   @test diaghessian(x -> x[1]*x[2]^2, [1, pi]) == ([0, 2],)
 
@@ -132,8 +166,8 @@ using ForwardDiff
   x = [0.1]
   y = rand(5)
   @test ForwardDiff.gradient(y->gradf1218(x,y), y) == ones(5)
-  # this returns (nothing,) -- now prints a warning
-  @test_broken Zygote.gradient(y->gradf1218(x,y), y) == ones(5)
+  gs = @test_logs (:warn, r"cannot track gradients") Zygote.gradient(y->gradf1218(x,y), y)
+  @test_broken gs == ones(5)
 end
 
 using FiniteDifferences: central_fdm, grad, to_vec
@@ -202,7 +236,9 @@ using Zygote: jvp, vjp
   Random.seed!(1)
   @test gradient(a -> sum(abs2, vjp(z -> a .* drop(z), z, d)), a)[1] ≈ 2a * sum(abs2, mask .* d)
 
-  @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
+  @test_deprecated begin
+    @test_throws ErrorException gradient(() -> sum(jvp(z -> mlp(m, z), x, v)), Params([m.W1]))
+  end
 end
 
 @testset "ForwardDiff Jacobian and Hessian closure cotangents" begin

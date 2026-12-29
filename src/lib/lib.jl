@@ -1,4 +1,3 @@
-using Base: RefValue
 using Base: ismutabletype
 
 # Interfaces
@@ -72,16 +71,12 @@ function accum(x::RefValue, y::RefValue)
   @assert x === y
   return x
 end
-function accum(x::NamedTuple, ref::RefValue)
-    # We do not actually do any accumulation here, because the ref will already have been mutated.
-  fieldnames(typeof(ref[])) ⊆ fieldnames(typeof(x)) || throw(ArgumentError("$(ref[]) keys from Ref must be a subset of $x keys"))
-  ref
-end
+# The uses of a mutable object add to its `Ref`, but rules may give a `NamedTuple` for one.
 function accum(ref::RefValue, x::NamedTuple)
-    # We do not actually do any accumulation here, because the ref will already have been mutated.
-  fieldnames(typeof(x)) ⊆ fieldnames(typeof(ref[])) || throw(ArgumentError("$x keys must be a subset of $(ref[]) keys from Ref"))
-  ref
+  ref[] = accum(ref[], x)
+  return ref
 end
+accum(x::NamedTuple, ref::RefValue) = accum(ref, x)
 
 accum(x::NamedTuple, y::ChainRulesCore.Tangent) = accum(x, wrap_chainrules_output(y))
 accum(x::ChainRulesCore.Tangent, y::NamedTuple) = accum(wrap_chainrules_output(x), y)
@@ -146,7 +141,7 @@ _unthunked(f, xs...) = f(map(_unthunk, xs)...)
 
 `f(unthunk.(xs)...)`, deferred if it is a number: the cotangent of a scalar is often a
 reduction (read back to the host on a GPU) that is then dropped, being that of a constant.
-So is an array if all `xs` were deferred by Zygote, as the cotangents of data used twice
+So is an array if all `xs` were deferred by Zygote, as the cotangents of data used repeatedly
 in broadcasts (#1722), but not by rules, as those of the weights of `W * x` in a loop.
 """
 function defer(f::F, xs::Vararg{Any,N}) where {F,N}  # specialized, for `promote_op` to be inferred
@@ -191,23 +186,39 @@ accum(x::AbstractThunk, y::Number) = defer(accum, x, y)
 
 # In-place accumulation (#365)
 
+const BufferArray = Union{Array{<:Number},AbstractGPUArray{<:Number}}
+# Of the entries of an array of e.g. arrays or structs, `nothing` where there is none yet
+const ElementArray = Array{>:Nothing}
+
 """
-    AccumBuffer(data::Array)
+    AccumBuffer(data, project=identity)
 
 A cotangent array allocated by `accum!!`, and referenced by nothing but the sum
 being accumulated, so that further cotangents can be added into it in place. Otherwise
 each `x[i]` in a loop would copy the whole cotangent of `x`.
 
 The reverse pass uses each partial sum once, and calls `unbuffer` on it before
-handing it to a pullback or returning it, so the buffer never escapes.
+handing it to a pullback or returning it, so the buffer never escapes. For
+wrapped arrays this is when `project` restores the structure of the sum.
+
+It is mutable to be allocated once, instead of boxed anew at each step of a loop.
 """
-struct AccumBuffer{A<:Array{<:Number}}
-  data::A
+mutable struct AccumBuffer{A<:Union{BufferArray,ElementArray,Diagonal},P}
+  const data::A
+  const project::P
 end
+AccumBuffer(data) = AccumBuffer(data, identity)
+
+const ElementBuffer = AccumBuffer{<:ElementArray}
+
+# Whether a type is, or a tuple of that type contains, an `S`
+_holds(S, T) = T <: S || (T <: Union{Tuple,NamedTuple} && any(F -> _holds(S, F), fieldtypes(T)))
 
 unbuffer(x) = x
-unbuffer(x::AccumBuffer) = x.data
+unbuffer(x::AccumBuffer) = x.project(x.data)
+unbuffer(x::ElementBuffer) = _narrow(x.data)
 unbuffer(x::NamedTuple) = map(unbuffer, x)
+@generated unbuffer(x::Tuple) = _holds(AccumBuffer, x) ? :(map(unbuffer, x)) : :x
 
 """
     accum!!(x, y, zs...)
@@ -223,21 +234,42 @@ accum!!(::Nothing, y) = y
 accum!!(::Nothing, ::Nothing) = nothing
 
 accum!!(x::Union{AbstractArray,AbstractThunk}, y::Union{AbstractArray,AbstractThunk}) =
-  _buffer(_unthunk(x), _unthunk(y))
-accum!!(x::AbstractThunk, y::AbstractThunk) = defer(_buffer, x, y)
-accum!!(x::DeferredThunk, y::DeferredThunk) = defer(accum, x, y)
+  x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : _buffer(_unthunk(x), _unthunk(y))
+accum!!(x::AbstractThunk, y::AbstractThunk) =
+  x isa IndexedCotangent || y isa IndexedCotangent ? _accum_indexed(x, y) : defer(_buffer, x, y)
+accum!!(x::DeferredThunk, y::DeferredThunk, zs::DeferredThunk...) = defer(accum, x, y, zs...)
+# Kept as entries for the pullback of the wrapper, see `wrapper_cotangent`
+accum!!(x::EntryThunk{<:FlippedOrProjected}, y::EntryThunk{<:FlippedOrProjected}, zs::EntryThunk{<:FlippedOrProjected}...) =
+  Thunk(IndexSum((x, y, zs...)))
 
 accum!!(x::AccumBuffer, y) = _add!!(x, y)
+@inline accum!!(x::AccumBuffer, y::EntryThunk) = _add!!(x, y)
 accum!!(x, y::AccumBuffer) = _add!!(y, x)
-accum!!(x::AccumBuffer, y::AccumBuffer) = _add!!(x, y.data)
+accum!!(x::AccumBuffer, y::AccumBuffer) = _add!!(x, unbuffer(y))
 accum!!(x::AccumBuffer, ::Nothing) = x
 accum!!(::Nothing, y::AccumBuffer) = y
 
-@generated function accum!!(x::NamedTuple, y::NamedTuple)
-  fieldnames(y) ⊆ fieldnames(x) || return :(accum(unbuffer(x), unbuffer(y)))
-  grad(field) = field in fieldnames(y) ? :(y.$field) : :nothing
-  Expr(:tuple, [:($f=accum!!(x.$f, $(grad(f)))) for f in fieldnames(x)]...)
+@generated function accum!!(x::NamedTuple, y::NamedTuple, zs::NamedTuple...)
+  types = (x, y, zs...)
+  all(t -> fieldnames(t) ⊆ fieldnames(x), types) ||
+    return :(accum(unbuffer(x), unbuffer(y), map(unbuffer, zs)...))
+  args = (:x, :y, (:(zs[$i]) for i in 1:length(zs))...)
+  terms(f) = [:($a.$f) for (a, t) in zip(args, types) if f in fieldnames(t) && fieldtype(t, f) !== Nothing]
+  Expr(:tuple, [:($f=accum_field!!($(terms(f)...))) for f in fieldnames(x)]...)
 end
+
+@generated function accum!!(x::Tuple, y::Tuple, zs::Tuple...)
+  types = (x, y, zs...)
+  args = (:x, :y, (:(zs[$i]) for i in 1:length(zs))...)
+  any(T -> _holds(Union{AbstractArray,AbstractThunk,AccumBuffer}, T), types) || return :(accum($(args...)))
+  allequal(map(fieldcount, types)) || return :(accum($((:(unbuffer($a)) for a in args)...)))
+  terms(i) = [:($a[$i]) for (a, t) in zip(args, types) if fieldtype(t, i) !== Nothing]
+  Expr(:tuple, [:(accum_field!!($(terms(i)...))) for i in 1:fieldcount(x)]...)
+end
+
+accum_field!!(xs...) = accum!!(xs...)
+accum_field!!(x::SingleIndexCotangent, y::SingleIndexCotangent, zs::SingleIndexCotangent...) =
+  Thunk(IndexSum((x, y, zs...)))
 
 # Unrolled like `accum(x, y, zs...)`, which it defers to when nothing can be buffered
 # (keeping its position-wise accumulation of tuples). Without a buffer to add into,
@@ -250,30 +282,85 @@ function accum!!(x, y, zs...)
       return :(accum($(args...)))
     keep = findall(!isequal(Nothing), types)
     length(keep) < length(args) && return :(accum!!($(args[keep]...)))
-    all(T -> T <: AbstractThunk, types) && return :(defer(_buffer, $(args...)))
-    all(T -> T <: Union{AbstractArray,AbstractThunk}, types) &&
-      return :(_buffer($([:(_unthunk($a)) for a in args]...)))
-    ex = :(accum!!(x, y))
-    for i in 1:length(zs)
-      ex = :(accum!!($ex, zs[$i]))
+    if any(T -> T <: IndexedCotangent, types)
+      # to add each in place: first any buffer, last what is cheap to add to one
+      if all(T -> T <: Union{AbstractArray,AbstractThunk,AccumBuffer}, types)
+        args = args[sortperm(types; by = T -> T <: AccumBuffer ? 1 : T <: IndexedCotangent ? 3 : 2)]
+      end
+    else
+      all(T -> T <: AbstractThunk, types) && return :(defer(_buffer, $(args...)))
+      all(T -> T <: Union{AbstractArray,AbstractThunk}, types) &&
+        return :(_buffer($([:(_unthunk($a)) for a in args]...)))
     end
-    ex
+    foldl((ex, a) -> :(accum!!($ex, $a)), args)
   else
     accum!!(accum!!(x, y), zs...)
   end
 end
 
-# `accum` of arrays broadcasts into a fresh array, which can then be owned.
-function _buffer(xs...)
-  z = accum(xs...)
-  z isa Array{<:Number} && !any(x -> _mightalias(z, x), xs) ? AccumBuffer(z) : z
+# `accum` of arrays broadcasts into a fresh array, which can then be owned, but passes on a lone
+# one (#1748). These are told apart by type, as loops and sums of `x[i]` are slow if the type of
+# the result isn't inferred.
+_buffer(x::AbstractArray, ::Nothing...) = x
+_buffer(::Nothing, y, zs...) = _buffer(y, zs...)
+function _buffer(x, ys...)
+  z = accum(any(y -> y isa AnyGPUArray, ys) ? x : _flat_gpu(x), ys...)
+  z isa BufferArray || return z
+  return AccumBuffer(any(y -> _mightalias(z, y), (x, ys...)) ? copy(z) : z)
 end
 _mightalias(z, x) = x isa AbstractArray && Base.mightalias(z, x)
 
+# The cotangent of `x[inds...]` is added in place, to an array made from the other one or itself.
+_accum_indexed(x::IndexedCotangent, y) = _accum_indexed(y, x)
+_accum_indexed(x::IndexedCotangent, y::IndexedCotangent) = _add!!(_own(x), y)
+function _accum_indexed(x, y::IndexedCotangent)
+  y isa EntryCotangent{<:ProjectedMatrix} && return _add!!(_own(y), _unthunk(x))
+  b = _own(x)
+  return b isa AccumBuffer ? _add!!(b, y) : _add!!(_own(y), b)
+end
+
+# `x` in a new array, if it can be a buffer
+_own(x) = x
+_own(x::AbstractThunk) = _own(_unthunk(x))
+_own(x::BufferArray) = AccumBuffer(copy(x))
+_own(x::ChainRules.OneElement) = _own_new(_dense(x))
+_own(t::IndexThunk) = _own_new(wrap_chainrules_output(t.f()))
+# Project the sum once. Projecting each entry of e.g. a Symmetric matrix
+# would allocate a whole matrix per read.
+_own(t::Union{Thunk{<:IndexCotangent{<:ProjectedMatrix}},Thunk{<:IndexCotangent{<:Any,ParentEntry}}}) = entry_buffer(t.f)
+_own(t::IndexSumThunk) = _own(t.f)
+_own(t::ElementThunk) = (dx = element_adjoint(t.f); dx === nothing ? nothing : AccumBuffer(dx))
+_own(s::IndexSum) = foldl(_add!!, Base.tail(s.terms); init=_own(first(s.terms)))
+_own_new(x) = x isa BufferArray ? AccumBuffer(x) : x
+_own_new(x::ChainRules.OneElement) = _own(x)
+
+function _dense(x::ChainRules.OneElement{T}) where {T}
+  dx = fill!(similar(Array{T}, axes(x)), zero(T))
+  dx[x.ind...] = x.val
+  return dx
+end
+
+_add!!(x, y) = accum(x, _unthunk(y))
 _add!!(b::AccumBuffer, ::Nothing) = b
 _add!!(b::AccumBuffer, y::AbstractThunk) = _add!!(b, _unthunk(y))
-_add!!(b::AccumBuffer, y) = accum(b.data, y)
+_add!!(b::AccumBuffer, y::IndexSumThunk) = foldl(_add!!, y.f.terms; init=b)
+@inline function _add!!(b::AccumBuffer, y::IndexThunk)
+  dx, c = b.data, y.f
+  dy = slice_cotangent(c)
+  dy isa AbstractZero && return b
+  if axes(dx) == axes(c.x) && promote_type(eltype(dx), eltype(dy)) == eltype(dx) &&
+     (dx isa AbstractGPUArray) == (c.x isa AnyGPUArray)
+    project = index_projector(c.x)
+    if b.project === project || b.project === identity
+      addindex!(dx, dy, c.inds)
+      return b.project === project ? b : AccumBuffer(dx, project)
+    end
+  end
+  return _buffer(unbuffer(b), index_adjoint(c.x, dy, c.inds))
+end
+_add!!(b::AccumBuffer, y) = accum(unbuffer(b), y)
 function _add!!(b::AccumBuffer, y::AbstractArray)
+  b.project === identity || return _add_projected!!(b, y)
   x = b.data
   # `add!!` adds a `OneElement` (from scalar `getindex`) in O(1).
   if ChainRulesCore.is_inplaceable_destination(x) && axes(x) == axes(y) &&
@@ -284,13 +371,38 @@ function _add!!(b::AccumBuffer, y::AbstractArray)
   end
   return _buffer(x, y)
 end
+function _add!!(b::AccumBuffer{<:AbstractGPUArray{<:Number}}, y::AbstractArray)
+  x = b.data
+  _on_gpu(y) && axes(x) == axes(y) && promote_type(eltype(x), eltype(y)) == eltype(x) ||
+    return _buffer(x, y)
+  x .+= y
+  return b
+end
+
+# `project` is linear, so can wait for the end of the sum here too.
+function _add_projected!!(b::AccumBuffer, y)
+  x = b.data
+  axes(x) == axes(y) && eltype(y) <: Number && !(y isa AnyGPUArray) || return _buffer(unbuffer(b), y)
+  x isa Diagonal && (y = Diagonal(y))
+  promote_type(eltype(x), eltype(y)) == eltype(x) || return AccumBuffer(x + y, b.project)
+  x isa Diagonal ? (x.diag .+= y.diag) :
+    ChainRulesCore.is_inplaceable_destination(x) ? add!!(x, y) : (x .+= y)
+  return b
+end
+
+_add!!(b::ElementBuffer, ::Nothing) = b
+_add!!(b::ElementBuffer, y::ElementThunk) = addelement!!(b, element_cotangent(y.f), y.f.ind)
+function _add!!(b::ElementBuffer, y::AbstractArray)
+  axes(b.data) == axes(y) || return accum(unbuffer(b), y)
+  return foldl((b, i) -> addelement!!(b, y[i], i), eachindex(IndexLinear(), y); init=b)
+end
 
 # Nested AD differentiates the reverse pass, so must not see the mutation.
 _pullback(cx::AContext, ::typeof(accum!!), xs...) = _pullback(cx, accum, xs...)
 @_adjoint_keepthunks unbuffer(x) = unbuffer(x), Δ -> (Δ,)
 
 # Core functions
-@_adjoint_keepthunks deepcopy(x) = deepcopy(x), ȳ -> (ȳ,)
+@adjoint deepcopy(x) = deepcopy(x), ȳ -> (ȳ,)
 
 @_adjoint_keepthunks (::Type{V})(x...) where V<:Val = V(x...), _ -> nothing
 
@@ -406,6 +518,15 @@ function _pullback(cx::AContext, ::typeof(literal_indexed_iterate), xs::Tuple, :
   (y, i+1), back
 end
 
+function _pullback(cx::AContext, ::typeof(literal_indexed_iterate), p::Pair, ::Val{i}, st...) where i
+  y, b = _pullback(cx, literal_getfield, p, Val(fieldname(typeof(p), i)))
+  function back(ȳ)
+    dxs = ȳ === nothing ? nothing : b(ȳ[1])
+    return dxs === nothing ? nothing : (nothing, dxs[2], nothing, map(_ -> nothing, st)...)
+  end
+  return (y, i+1), back
+end
+
 # Needed for iteration lowering
 @_adjoint_keepthunks Core.getfield(xs::NTuple{N,Any}, i::Int) where N =
   (xs[i], Δ -> (ntuple(j -> i == j ? Δ : nothing, Val(N)), nothing))
@@ -490,8 +611,19 @@ end
 
 unapply(t, xs) = _unapply(t, xs)[1]
 
+# Whether iterating a `T` calls the function of a generator
+_generates(::Type) = false
+_generates(::Type{<:Base.Generator}) = true
+_generates(::Type{<:Iterators.Enumerate{I}}) where {I} = _generates(I)
+_generates(::Type{<:Iterators.Take{I}}) where {I} = _generates(I)
+_generates(::Type{<:Union{Iterators.Zip{Is},Iterators.ProductIterator{Is}}}) where {Is} = any(_generates, fieldtypes(Is))
+@generated _has_generator(x) = _generates(x)
+@generated _collected_in_splat(args::Tuple) = any(T -> _generates(T) || T <: Base.ValueIterator, fieldtypes(args))
+
+# Calling the builtin directly avoids the inference recursion limit that the
+# Core._apply wrapper can trigger in nested splats (#1810).
 @_adjoint_keepthunks! function Core._apply(f, args...)
-  y, back = Core._apply(_pullback, (__context__, f), args...)
+  y, back = Core._apply_iterate(iterate, _pullback, (__context__, f), args...)
   st = map(_empty, args)
   y, function (Δ)
     Δ = back(Δ)
@@ -501,12 +633,26 @@ unapply(t, xs) = _unapply(t, xs)[1]
 end
 
 @_adjoint_keepthunks! function Core._apply_iterate(::typeof(iterate), f, args...)
-  y, back = Core._apply(_pullback, (__context__, f), args...)
+  _collected_in_splat(args) && return _splat_generators_pullback(__context__, f, args)
+  y, back = Core._apply_iterate(iterate, _pullback, (__context__, f), args...)
   st = map(_empty, args)
   y, function (Δ)
     Δ = back(Δ)
     Δ === nothing ? nothing :
       (nothing, first(Δ), unapply(st, _tail(Δ))...)
+  end
+end
+
+# A splatted generator is collected first, see `_collect_generators`, and so are the values
+# of a dictionary, whose cotangent can't be a tuple.
+function _splat_generators_pullback(cx, f, args)
+  xs_backs = map(arg -> _pullback(cx, _collect_if_generator, arg), args)
+  y, back = _pullback(cx, Core._apply_iterate, iterate, f, map(first, xs_backs)...)
+  return y, function (Δ)
+    dxs = back(Δ)
+    dxs === nothing && return nothing
+    dargs = map((x_back, dx) -> gradindex(last(x_back)(dx), 2), xs_backs, Base.tail(Base.tail(Base.tail(dxs))))
+    return (nothing, dxs[3], dargs...)
   end
 end
 
@@ -522,21 +668,38 @@ end
 
 @generated nt_nothing(x) = Expr(:tuple, [:($f=nothing) for f in fieldnames(x)]...)
 
-@generated pair(::Val{k}, v, _=nothing) where k = :($k = v,)
-@generated pair(::Val{k}, v, ::NamedTuple{keys}) where {k,keys} = k isa Int ? :($(getfield(keys, k)) = v,) : :($k = v,)
+@generated pair(::Val{k}, v) where k = :($k = v,)
+
+function field_tangent(cx, x, ::Val{f}, Δ) where f
+  key = f isa Int ? fieldname(typeof(x), f) : f
+  if isimmutable(x)
+    dx = (; nt_nothing(x)..., pair(Val(key), Δ)...)
+    return _project(x, dx)
+  else
+    dx = grad_mut(cx, x)
+    dx[] = (; dx[]..., pair(Val(key), accum(getfield(dx[], key), Δ))...)
+    return dx
+  end
+end
+field_tangent(cx, x::Tuple, i::Val, Δ) = onehot_tuple(Val(length(x)), i, Δ)
+field_tangent(cx, x::Module, i::Val, Δ) = nothing
 
 @_adjoint_keepthunks function literal_getfield(x, ::Val{f}) where f
   val = getfield(x, f)
   function back(Δ)
     accum_param(__context__, val, Δ) === nothing && return
-    if isimmutable(x)
-      dx = (; nt_nothing(x)..., pair(Val(f), Δ, x)...)
-      (_project(x, dx), nothing)
-    else
-      dx = grad_mut(__context__, x)
-      dx[] = (; dx[]..., pair(Val(f), accum(getfield(dx[], f), Δ))...)
-      return (dx,nothing)
-    end
+    return (field_tangent(__context__, x, Val(f), Δ), nothing)
+  end
+  unwrap(val), back
+end
+
+# Preserve the memory order and bounds check on the original read.
+@_adjoint_keepthunks function getfield(x, f, option, rest...)
+  val = getfield(x, f, option, rest...)
+  function back(Δ)
+    accum_param(__context__, val, Δ) === nothing && return
+    dx = field_tangent(__context__, x, Val(f), Δ)
+    return (dx, nothing, nothing, map(_ -> nothing, rest)...)
   end
   unwrap(val), back
 end
@@ -632,25 +795,28 @@ end
   x, Jnew{T,typeof(g),true}(g)
 end
 
+# The cotangent of the new object, of which `g` is the `Ref` if it is mutable
+new_cotangent(::Nothing, Δ) = Δ
+function new_cotangent(g::RefValue, Δ)
+  Δ isa RefValue || accum(g, Δ)
+  x̄ = g[]
+  g[] = nt_nothing(x̄)
+  return x̄
+end
+
 # TODO captured mutables + multiple calls to `back`
-@generated function (back::Jnew{T,G,false})(Δ::Union{NamedTuple,Nothing,RefValue}) where {T,G}
+@generated function (back::Jnew{T,G,false})(Δ::Union{NamedTuple,Nothing,RefValue,ByRef}) where {T,G}
   !ismutabletype(T) && Δ == Nothing && return :nothing
-  Δ = G == Nothing ? :Δ :
-      Δ <: RefValue ? :(back.g[]) :
-      :(accum(back.g[], Δ))
   quote
-    x̄ = $Δ
-    $(G == Nothing || :(back.g[] = nt_nothing($Δ)))
+    x̄ = new_cotangent(back.g, Δ)
     (nothing, $(map(f -> :(x̄.$f), fieldnames(T))...))
   end
 end
 
-@generated function (back::Jnew{T,G,true})(Δ::Union{NamedTuple,Nothing,RefValue}) where {T,G}
+@generated function (back::Jnew{T,G,true})(Δ::Union{NamedTuple,Nothing,RefValue,ByRef}) where {T,G}
   !ismutabletype(T) && Δ == Nothing && return :nothing
-  Δ = G == Nothing ? :Δ : :(back.g)
   quote
-    x̄ = $Δ
-    $(G == Nothing || :($Δ = nt_nothing($Δ)))
+    x̄ = new_cotangent(back.g, Δ)
     (nothing, ($(map(f -> :(x̄.$f), fieldnames(T))...),))
   end
 end

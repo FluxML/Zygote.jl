@@ -6,6 +6,7 @@ using LinearAlgebra
 using Statistics
 using SparseArrays
 using FillArrays
+using JLArrays: JLArray
 using AbstractFFTs
 using FFTW
 using Distances
@@ -22,6 +23,15 @@ import LogExpFunctions
   @test gradtest(+, A, B)
   @test gradtest(-, A, B)
   @test gradtest(-, A)
+end
+
+@testset "number read from an array given to a rule" begin
+  # rules need an array that BLAS or FFTW takes
+  X = randn(ComplexF64, 3, 4)
+  w = [cispi(-(l - 1) / 2) for _ in 1:3, l in 1:4]
+  @test gradient(X -> abs2(fft(X)[1, 2]), X)[1] ≈ 2 .* sum(w .* X) .* conj.(w)
+  A, B = randn(3, 4), randn(4, 2)
+  @test gradient(A -> (A * B)[2, 1], A)[1] ≈ [0 1 0]' * B[:, 1]'
 end
 
 @testset "AbstractFFTs" begin
@@ -51,7 +61,7 @@ end
       # same for the inverse
       @test gradient((X̂)->real.(fft(ifft(X̂))[i, j]), X̂)[1] ≈ indicateMat
       # same for rfft(irfft)
-      @test_broken gradient((X)->real.(irfft(rfft(X), size(X,1)))[i, j], X)[1] ≈ real.(indicateMat)
+      @test gradient((X)->real.(irfft(rfft(X), size(X,1)))[i, j], X)[1] ≈ real.(indicateMat)
       # rfft isn't actually surjective, so rfft(irfft) can't really be tested this way.
 
       # the gradients are actually just evaluating the inverse transform on the
@@ -186,6 +196,17 @@ end
   @test back(ones(N))[1] isa Vector
   @test back(ones(N))[1] == ones(N) .* exp(x)
   @test gradtest(x->exp.(Fill(3 * first(x), N)), [x])
+
+  # A GPU cotangent broadcasts the scalar pullback, which Adapt must rebuild for the device (#1790).
+  @testset "unary broadcast with a GPU cotangent" begin
+    d = Float32[1, 2, 3]
+    _, back = Zygote.pullback(x -> exp.(x), Fill(0.5f0, 3))
+    dx = back(JLArray(d))[1]
+    @test dx isa JLArray
+    @test Array(dx) ≈ back(d)[1]
+    w = JLArray(d)
+    @test gradient(a -> sum(exp.(Fill(a, 3)) .* w), 0.5f0)[1] ≈ gradient(a -> sum(exp.(Fill(a, 3)) .* d), 0.5f0)[1]
+  end
 
   # Ops with a single-argument rule on `Numeric` used to be ambiguous with the `Fill` one (#1688).
   @testset "unary broadcast of $f" for f in (+, -, identity, tanh, exp, log, sqrt, inv, conj, real, imag, abs2, Float32,

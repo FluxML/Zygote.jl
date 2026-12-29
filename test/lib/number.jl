@@ -39,6 +39,22 @@
     # broadcasted path
     @test gradient(x -> sum(sqrt.(x.^2)), [0.0, 1.0, -2.0]) == ([0.0, 1.0, -1.0],)
     @test gradient(x -> sum(x.^2), [0.0, 1.0]) == ([0.0, 2.0],)
+    # `Inf` and `NaN` cotangents, also complex
+    for Δ in (Inf, NaN, complex(Inf, 1.0))
+      @test pullback(x -> x^2, 0.0im)[2](Δ) == (0.0im,)
+      @test pullback(x -> x.^2, [0.0im])[2]([Δ]) == ([0.0im],)
+    end
+  end
+
+  @testset "higher derivatives of literal_pow (#726)" begin
+    D(f) = x -> gradient(f, x)[1]
+    # where the first derivative is zero, its own derivative isn't
+    @test D(D(x -> x^2))(0.0) === 2.0
+    @test D(D(x -> x^2))(0f0) === 2f0
+    @test Zygote.hessian_reverse(x -> x[1]^2 + 3 * x[2]^2, [0.0, 0.0]) == [2 0; 0 6]
+    @test Zygote.hessian_reverse(x -> sum(x .^ 2), [0.0, 1.0]) == [2 0; 0 2]
+    # as `D(D(D(x -> x^3)))` does, which takes much longer to compile
+    @test D(D(x -> Zygote._literal_pow_df(x, Val(3))))(2.0) == 6.0
   end
 
   @testset "flipsign / copysign" begin

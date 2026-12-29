@@ -1,4 +1,5 @@
 using Random, FillArrays, AbstractFFTs
+using SparseArrays: SparseArrays
 using FillArrays: AbstractFill, getindex_value
 using Base.Broadcast: broadcasted, broadcast_shape
 using Distributed: pmap, AbstractWorkerPool
@@ -27,13 +28,14 @@ end
 end
 
 @adjoint function collect(d::Dict)
-  _keys = collect(keys(d))
-  collect_dict_pullback(Δ) = (reconstruct_if_dict(Δ, _keys),)
-  collect(d), collect_dict_pullback
+  ps = collect(d)
+  collect_dict_pullback(Δ) = (_accum_pairs(__context__, d, ps, map(last_or_nothing, Δ)),)
+  ps, collect_dict_pullback
 end
 
 # Array Constructors
 @adjoint function (::Type{T})(x::Number, sz) where {T <: Fill}
+    back(Δ::ChainRules.OneElement) = (isderiving() ? sum(Δ) : Δ.val, nothing)
     back(Δ::AbstractArray) = (lazy_cotangent(x, () -> sum(Δ)), nothing)
     back(Δ::NamedTuple) = (Δ.value, nothing)
     return Fill(x, sz), back
@@ -248,11 +250,18 @@ _reverse(x::Symmetric) = Symmetric(_reverse(x.data), x.uplo == 'U' ? :L : :U)
 _tryaxes(x) = (s = Base.IteratorSize(x); s isa Base.HasShape ? axes(x) : s isa Base.HasLength ? (Base.OneTo(length(x)),) : throw(ArgumentError("iterator size must be finite")))
 _tryaxes(x::AbstractArray) = axes(x)
 _tryaxes(x::Tuple) = Val(length(x))
+_tryaxes(x::NamedTuple{K}) where {K} = NamedTuple{K}
 _tryaxes(x::Number) = x
 _restore(dx::AbstractArray{Nothing}, ax::Tuple) = similar(dx, ax)
 _restore(dx, ax::Tuple) = axes(dx) == ax ? dx : reshape(vcat(dx, falses(prod(map(length, ax)) - length(dx))), ax)
 _restore(dx, ::Val{N}) where {N} = ntuple(i -> get(dx,i,nothing), N)
+_restore(dx, ::Type{NamedTuple{K}}) where {K} = NamedTuple{K}(_restore(dx, Val(length(K))))
 _restore(dx, ::Number) = only(dx)
+# `map` over a tuple or named tuple with a vector Δ (as from a comprehension over it) gives a
+# vector cotangent; restore it to the argument's type, as the other branches of `∇map` do,
+# so that cotangents from both can be accumulated.
+_restore_vector(dx, ax) = dx
+_restore_vector(dx::AbstractVector, ax::Union{Val, Type{<:NamedTuple}}) = _restore(dx, ax)
 
 # Sometimes a pullback doesn't return a Tuple, but rather returns only a
 # single nothing to say "all arguments have zero cotangent". This function is needed to
@@ -268,7 +277,7 @@ for (mapfunc,∇mapfunc) in [(:map,:∇map),(:pmap,:∇pmap)]
     function map_back(Δ)
       if Base.issingletontype(F) && length(args) == 1
         Δarg = $mapfunc(((_,pb), δ) -> last_or_nothing(pb(δ)), ys_and_backs, Δ) # No unzip needed
-        (nothing, Δarg)
+        (nothing, _restore_vector(Δarg, arg_ax[1]))
       elseif Base.issingletontype(F)
         # Ensures `f` is pure: nothing captured & no state.
         unzipped = _unzip($mapfunc(((_,pb), δ) -> tailmemaybe(pb(δ)), ys_and_backs, Δ), Val(N))
@@ -312,49 +321,118 @@ _unthunk_whole(Δ::AbstractThunk) = unthunk_tangent(Δ)
   end
 end
 
+# The cotangent of a collected iterator is an array, from which that of a generator inside it can't
+# be computed. So the functions of its generators are composed into one, mapped over an iterator
+# without generators. This keeps their calls interleaved.
+function _collect_generators(iter)
+  f, xs = _split_generators(iter)
+  # `map` over a tuple gives a tuple
+  return collect(Base.Generator(f, xs isa Union{Tuple,NamedTuple} ? collect(xs) : xs))
+end
+_collect_generators(iter, ::Val{false}) = iter
+_collect_generators(iter, ::Val{true}) = _collect_generators(iter)
+_collect_if_generator(iter) = _collect_generators(iter, Val(_has_generator(iter)))
+_collect_if_generator(iter::Base.ValueIterator) = [v for v in iter]
+
+# `f, xs` such that `iter` gives `f(x) for x in xs`
+_split_generators(iter) = identity, iter
+function _split_generators(g::Base.Generator)
+  f, xs = _split_generators(g.iter)
+  return f === identity ? g.f : g.f ∘ f, xs
+end
+function _split_generators(e::Iterators.Enumerate)
+  f, xs = _split_generators(e.itr)
+  start = @static hasfield(Iterators.Enumerate, :from) ? (; from = e.from) : (;)
+  return ((i, x),) -> (i, f(x)), enumerate(xs; start...)
+end
+function _split_generators(t::Iterators.Take)
+  f, xs = _split_generators(t.xs)
+  return f, Iterators.take(xs, t.n)
+end
+function _split_generators(z::Iterators.Zip)
+  fs_xs = map(_split_generators, z.is)
+  fs = map(first, fs_xs)
+  return x -> map(|>, x, fs), zip(map(last, fs_xs)...)
+end
+# Only the first generator is run again for each entry of the others.
+function _split_generators(p::Iterators.ProductIterator)
+  f, xs = _split_generators(first(p.iterators))
+  rest = map(_collect_if_generator, Base.tail(p.iterators))
+  return x -> (f(first(x)), Base.tail(x)...), Iterators.product(xs, rest...)
+end
+
+function _collect_generators_pullback(cx, iter)
+  y, back = _pullback(cx, _collect_generators, iter)
+  return y, Δ -> (dxs = back(Δ); dxs === nothing ? nothing : Base.tail(dxs))
+end
+
 function _pullback(cx::AContext, ::typeof(collect), g::Base.Generator)
-  giter, _keys = collect_if_dict(g.iter) # map is not defined for dictionaries
+  _has_generator(g.iter) && return _pullback(cx, _collect_generators, g)
+  giter, restore = _mappable(cx, g.iter)
   y, map_pullback = ∇map(cx, g.f, giter)
 
   collect_pullback(::Nothing) = nothing
 
   function collect_pullback(ȳ)
     f̄, x̄ = map_pullback(ȳ)
-    x̄ = reconstruct_if_dict(x̄, _keys) # return a dictionary if needed
-    (nothing, (f = f̄, iter = x̄),)
+    _generator_cotangent(f̄, restore(x̄))
   end
   y, collect_pullback ∘ unthunk_tangent
 end
 
-collect_if_dict(x::Dict) = collect(x), collect(keys(x))
-collect_if_dict(x) = x, nothing
+# Functions, for the type of a dictionary's cotangent, a `Union`, to be split in inference.
+_generator_cotangent(f̄, x̄) = (nothing, (f = f̄, iter = x̄))
+_values_cotangent(::Nothing) = nothing
+_values_cotangent(d̄) = (; dict = d̄)
 
-reconstruct_if_dict(x̄, _keys::Nothing) = x̄
-
-function reconstruct_if_dict(x̄, _keys)
-  # This reverses `collect_if_dict`, which returns `_keys::Nothing` if x is not a Dict
-  @assert x̄ isa AbstractVector{<:Union{Nothing, NamedTuple{(:first,:second)}}}
-  # we don't compute gradients with respect to keys
-  # @assert all(x -> x === nothing || x[1] == 0 || x[1] === nothing, x̄)
-  d̄ = Dict(k => isnothing(x) ? nothing : x[2] for (x, k) in zip(x̄, _keys))
-  return d̄
+# Collects what `map` is not defined for, or does not map to an array of (value, pullback) pairs.
+# The second output gives the cotangent of `x` from that of the array.
+_mappable(cx, x) = x, identity
+_mappable(cx, x::Union{LinearAlgebra.AdjOrTransAbsVec,SparseArrays.AbstractSparseArray}) =
+  collect(x), dx -> dx isa AbstractArray{Nothing} ? nothing : _project(x, _iter_cotangent(x, dx))
+_mappable(cx, x::Number) = collect(x), only
+_mappable(cx, x::Base.KeySet) = collect(x), Returns(nothing)  # we don't compute gradients with respect to keys
+function _mappable(cx, x::Base.ValueIterator)
+  ps = collect(x.dict)
+  return map(last, ps), dx -> _values_cotangent(_accum_pairs(cx, x.dict, ps, dx))
 end
-
-@_adjoint_keepthunks iterate(r::UnitRange, i...) = iterate(r, i...), _ -> nothing
+_mappable(cx, x::Union{AbstractSet,AbstractString}) = collect(x), dx -> dx isa AbstractArray{Nothing} ? nothing : dx
+function _mappable(cx, x::AbstractDict)
+  ps = collect(x)
+  return ps, dx -> _accum_pairs(cx, x, ps, map(last_or_nothing, dx))
+end
+function _mappable(cx, x::Base.Pairs)
+  data = getfield(x, :data)
+  function restore(dx)
+    dx isa AbstractArray{Nothing} && return nothing
+    dvals = map(dp -> dp === nothing ? nothing : dp.second, dx)
+    return (data = _restore(_iter_cotangent(data, dvals), _tryaxes(data)), itr = nothing)
+  end
+  return collect(x), restore
+end
 
 # Iterators
 
-@adjoint function enumerate(xs)
+# Julia 1.15 adds a keyword `from` to `enumerate`, and a field to `Enumerate`, so the
+# cotangent of the iterator can also be `(itr = ..., from = ...)` (#1809).
+@adjoint function enumerate(xs; kw...)
   back(::AbstractArray{Nothing}) = nothing
-  back(dy::NamedTuple{(:itr,)}) = tuple(dy.itr)
-  back(diys::AbstractArray{Union{Nothing, T}}) where T = (map(x -> x === nothing ? x : last(x), diys),)
+  back(dy::NamedTuple) = tuple(dy.itr)
+  back(diys::AbstractArray{Union{Nothing, T}}) where T =
+    (_iter_cotangent(xs, map(x -> x === nothing ? x : last(x), diys)),)
   back(diys) = (map(last, diys),)
-  enumerate(xs), back
+  enumerate(xs; kw...), back
 end
 
 function _pullback(cx::AContext, ::Type{<:Iterators.Filter}, f, x)
-  res, back = _pullback(cx, filter, f, collect(x))
-  return res, back ∘ unthunk_tangent
+  _has_generator(x) && return _pullback(cx, (f, x) -> filter(f, _collect_generators(x)), f, x)
+  xs, restore = _mappable(cx, x)
+  res, back = _pullback(cx, filter, f, collect(xs))
+  function filter_pullback(Δ)
+    dxs = back(unthunk_tangent(Δ))
+    return dxs === nothing ? nothing : (dxs[1], dxs[2], restore(_unthunk(dxs[3])))
+  end
+  return res, filter_pullback
 end
 
 _ndims(::Base.HasShape{d}) where {d} = d
@@ -383,14 +461,24 @@ end
 end
 
 @adjoint function Base.collect(p::Base.Iterators.ProductIterator)
+  _has_generator(p) && return _collect_generators_pullback(__context__, p)
   collect_product_pullback(dy) = ((iterators=productfunc(p.iterators, dy),),)
   return collect(p), collect_product_pullback
 end
 
+# Like splatting (#1765), an element that isn't used, e.g. one skipped by a conditional generator,
+# has cotangent `nothing`. For an array of numbers it becomes a zero, so the gradient is numeric.
+# Arrays of other things, and arrays where no element is used at all, are left as they are.
+function _iter_cotangent(x::AbstractArray, dx::AbstractArray)
+  d = _splat_cotangent(dx, _splat_type(x))
+  return d === nothing ? dx : d
+end
+_iter_cotangent(x, dx) = dx
+
 function zipfunc(xs, dy)
   getters = ntuple(n -> StaticGetter{n}(), length(xs))
   map(xs, getters) do x, getter
-    dx = map(getter, dy)
+    dx = _iter_cotangent(x, map(getter, dy))
     _project(x, _restore(dx, _tryaxes(x)))
   end
 end
@@ -403,6 +491,7 @@ end
 end
 
 @adjoint function Base.collect(z::Base.Iterators.Zip)
+  _has_generator(z) && return _collect_generators_pullback(__context__, z)
   collect_zip_pullback(dy::AbstractArray) = ((is=zipfunc(z.is, dy),),)
   collect(z), collect_zip_pullback
 end
@@ -418,11 +507,44 @@ takefunc(itr, dy) = _restore(dy, _tryaxes(itr))
 end
 
 @adjoint function Base.collect(t::Iterators.Take)
+    _has_generator(t) && return _collect_generators_pullback(__context__, t)
     collect_take_pullback(dy) = ((xs=takefunc(t.xs, dy), n=nothing),)
     collect(t), collect_take_pullback
 end
 
 # Reductions
+
+# The generic sum rule adds closure tangents with `+`, materialising a whole array
+# for each `x[i]` or `view(x, :, i)` captured by the closure (#365).
+function _use_sum_pullback(rule, f, args)
+  rule === nothing && return false
+  f === typeof(sum) || args[1] <: NamedTuple{(:dims,)} || return false
+  return rule.method.module === ChainRules &&
+    rule.method.sig == Tuple{typeof(rrule), RuleConfig{>:HasReverseMode}, typeof(sum), Any, AbstractArray} &&
+    !Base.issingletontype(args[end-1])
+end
+
+_sum_pullback(cx, _, args...) = ∇sum(cx, args...)
+
+function ∇sum(cx, kws, ::typeof(sum), f, xs)
+  y, back = ∇sum(cx, f, xs, kws.dims)
+  return y, kw_pullback(back)
+end
+
+function ∇sum(cx, f::F, xs, dims=:) where F
+  # A comprehension also works for row vectors, where map would adjoint each pair.
+  ys_and_backs = [_pullback(cx, f, x) for x in xs]
+  function sum_back(Δ)
+    dy = _unthunk(Δ)
+    ds = dims isa Colon ? map(yb -> last(yb)(dy), ys_and_backs) :
+      broadcast((yb, d) -> last(yb)(d), ys_and_backs, dy)
+    df = unbuffer(mapfoldl(StaticGetter{1}(), accum!!, ds; init=nothing))
+    dxs = map(_unthunk ∘ StaticGetter{2}(), ds)
+    return (nothing, df, _project(xs, dxs))
+  end
+  sum_back(::Nothing) = nothing
+  return sum(first, ys_and_backs; dims), sum_back
+end
 
 function _pullback(cx::AContext, ::typeof(prod), f, xs::AbstractArray)
   return _pullback(cx, (f, xs) -> prod(f.(xs)), f, xs)
@@ -433,6 +555,20 @@ end
 # otherwise be differentiated element by element, with a quadratic cost (#1691).
 # Other operators keep using the generic path.
 const ArrayOrGenerator = Union{AbstractArray, Base.Generator{<:AbstractArray}}
+
+# Keep the two generators lazy and accumulate their captures in the map pullback (#1487).
+function _pullback(cx::AContext, ::typeof(mapreduce), f, ::typeof(+),
+                   g::Base.Generator{<:AbstractVector}, h::Base.Generator{<:AbstractVector})
+  (isempty(g.iter) || isempty(h.iter)) && return mapreduce(f, +, g, h), _ -> nothing
+  return _pullback(cx, _mapreduce_generators, f, +, g, h)
+end
+
+function _mapreduce_generators(f, op, g, h)
+  gf, hf = g.f, h.f
+  ys = map((i, j) -> f(gf(i), hf(j)), g.iter, h.iter)
+  # The foldl rule needs two inputs. Base widens a lone Bool to Int.
+  return length(ys) == 1 ? Base.reduce_first(op, only(ys)) : foldl(op, ys)
+end
 
 for (op, red) in ((:+, :sum), (:*, :prod))
   @eval begin
@@ -519,7 +655,7 @@ end
 # These run the same algorithm, keeping each step's pullback to call them in reverse order.
 
 _vec_or_tuple(xs::AbstractArray) = vec(xs)
-_vec_or_tuple(xs::Tuple) = xs
+_vec_or_tuple(xs::Union{Tuple,Iterators.Drop}) = xs
 
 _reshape_as(ys, xs::AbstractArray) = reshape(ys, axes(xs))
 _reshape_as(ys, ::Tuple) = ys
@@ -539,25 +675,69 @@ function _scan_pullbacks(cx, op::F, init, xs) where {F}
   end
 end
 
-# `Δacc` is the cotangent of the last result, `Δys` those of all of them (or `nothing`).
-function _scan_back(xs, steps, Δacc, Δys)
+# `Δacc` is the cotangent of the last result, `Δys` those of all of them (or `nothing`). Returns
+# the cotangents of `op`, the initial value, and the entries of `xs`.
+function _scan_back(steps, Δacc, Δys)
   isempty(steps) && return nothing, Δacc, nothing
   rsteps = _lazy_reverse(steps)
   rΔys = Δys === nothing ? map(_ -> nothing, rsteps) : _lazy_reverse(_vec_or_tuple(Δys))
   rΔs = accumulate(_zip2(rsteps, rΔys); init = (nothing, Δacc, nothing)) do (_, δacc, _), ((_, back), δy)
     _nothing3(back(accum(δacc, δy)))
   end
-  Δop = reduce(accum, map(first, rΔs); init = nothing)
-  Δxs = _project(xs, _reshape_as(map(last, _lazy_reverse(rΔs)), xs))
-  return Δop, last(rΔs)[2], Δxs
+  Δop = unbuffer(mapfoldl(first, accum!!, rΔs; init = nothing))
+  return Δop, last(rΔs)[2], map(last, _lazy_reverse(rΔs))
+end
+
+_scan_project(xs, ::Nothing) = nothing
+_scan_project(xs, Δxs) = _project(xs, _reshape_as(Δxs, xs))
+
+# Without `init` the first entry is the initial value. Its type may differ from that of the results,
+# which `accumulate` of a vector doesn't allow for on Julia 1.10, unlike that of an iterator.
+_drop_first(xs::AbstractArray) = Iterators.drop(vec(xs), 1)
+_drop_first(xs::Tuple) = Base.tail(xs)
+_rest(xs::AbstractArray) = @view vec(xs)[begin+1:end]
+_rest(xs::Tuple) = Base.tail(xs)
+_prepend(x, ys::Tuple) = (x, ys...)
+_prepend(x, ys::AbstractVector) = vcat([x], ys)
+_prepend(x, ::Nothing, ::AbstractArray) = [x]
+_prepend(x, ::Nothing, ::Tuple) = (x,)
+_prepend(x, ys, _) = _prepend(x, ys)
+
+# The generic rules add the cotangents of a closure out of place, see `_use_sum_pullback`.
+_use_scan_pullback(rule, f, args) = f <: Union{typeof(foldl),typeof(accumulate)} && rule !== nothing &&
+  rule.method.module === ChainRules && !Base.issingletontype(args[1]) && !(args[2] <: AnyGPUArray) &&
+  rule.method.sig <: Tuple{typeof(rrule),RuleConfig,f,Any,Union{AbstractArray,Tuple}}
+
+_scan_pullback(cx, f, args...) = ∇scan(cx, f, args...)
+
+function ∇scan(cx, ::typeof(foldl), op, xs)
+  x1 = first(xs)
+  steps = _scan_pullbacks(cx, op, x1, _drop_first(xs))
+  function foldl_pullback(Δ)
+    Δop, Δx1, Δxs = _scan_back(steps, unthunk_tangent(Δ), nothing)
+    return (nothing, Δop, _scan_project(xs, _iter_cotangent(xs, _prepend(Δx1, Δxs, xs))))
+  end
+  foldl_pullback(::Nothing) = nothing
+  return isempty(steps) ? x1 : first(last(steps)), foldl_pullback
+end
+
+function ∇scan(cx, ::typeof(accumulate), op, xs)
+  steps = _scan_pullbacks(cx, op, first(xs), _drop_first(xs))
+  function accumulate_pullback(Δ)
+    Δys = unthunk_tangent(Δ)
+    Δop, Δx1, Δxs = _scan_back(steps, nothing, _rest(Δys))
+    return (nothing, Δop, _scan_project(xs, _iter_cotangent(xs, _prepend(accum(Δx1, first(Δys)), Δxs, xs))))
+  end
+  accumulate_pullback(::Nothing) = nothing
+  return _reshape_as(_prepend(first(xs), map(first, steps)), xs), accumulate_pullback
 end
 
 function _pullback(cx::AContext, ::Core.kwftype(typeof(foldl)), kws::NamedTuple{(:init,)},
                    ::typeof(foldl), op::F, xs::Union{AbstractArray, Tuple}) where {F}
   steps = _scan_pullbacks(cx, op, kws.init, xs)
   function foldl_kw_pullback(Δ)
-    Δop, Δinit, Δxs = _scan_back(xs, steps, unthunk_tangent(Δ), nothing)
-    return (nothing, (init = Δinit,), nothing, Δop, Δxs)
+    Δop, Δinit, Δxs = _scan_back(steps, unthunk_tangent(Δ), nothing)
+    return (nothing, (init = Δinit,), nothing, Δop, _scan_project(xs, Δxs))
   end
   foldl_kw_pullback(::Nothing) = nothing
   return isempty(steps) ? kws.init : first(last(steps)), foldl_kw_pullback
@@ -595,8 +775,8 @@ end
 function _accumulate_scan(cx, op::F, xs, init) where {F}
   steps = _scan_pullbacks(cx, op, init, xs)
   function accumulate_scan_back(Δ)
-    Δop, Δinit, Δxs = _scan_back(xs, steps, nothing, Δ)
-    return Δop, Δxs, (init = Δinit,)
+    Δop, Δinit, Δxs = _scan_back(steps, nothing, Δ)
+    return Δop, _scan_project(xs, Δxs), (init = Δinit,)
   end
   return _reshape_as(map(first, steps), xs), accumulate_scan_back
 end
@@ -792,10 +972,25 @@ end
 # LinAlg Matrix Types
 # ===================
 
-@adjoint LinearAlgebra.LowerTriangular(A) = LowerTriangular(A), Δ->(LowerTriangular(Δ),)
-@adjoint LinearAlgebra.UpperTriangular(A) = UpperTriangular(A), Δ->(UpperTriangular(Δ),)
-@adjoint LinearAlgebra.UnitLowerTriangular(A) = UnitLowerTriangular(A), Δ->(UnitLowerTriangular(Δ)-I,)
-@adjoint LinearAlgebra.UnitUpperTriangular(A) = UnitUpperTriangular(A), Δ->(UnitUpperTriangular(Δ)-I,)
+for (T, back) in (:LowerTriangular => LowerTriangular, :UpperTriangular => UpperTriangular,
+                  :UnitLowerTriangular => :(Δ -> UnitLowerTriangular(Δ) - I),
+                  :UnitUpperTriangular => :(Δ -> UnitUpperTriangular(Δ) - I))
+  @eval @_adjoint_keepthunks LinearAlgebra.$T(A) = $T(A), Δ -> (wrapper_cotangent($back, Δ),)
+end
+
+# As the rules of ChainRules, but for the entries read from the wrapper
+@_adjoint_keepthunks function LinearAlgebra.Diagonal(x::HostVector)
+  y, back = chain_rrule(ZygoteRuleConfig(__context__), Diagonal, x)
+  return y, Δ -> (wrapper_cotangent(Δ -> back(Δ)[2], Δ),)
+end
+for op in (:(Base.adjoint), :(Base.transpose))  # not ZygoteRules' `adjoint`
+  @eval @_adjoint_keepthunks function $op(x::Union{HostVector,ArrayOrView{<:Number,2},StructuredMatrix})
+    y, back = chain_rrule(ZygoteRuleConfig(__context__), $op, x)
+    flip_back(Δ) = (dxs = back(Δ); dxs === nothing ? nothing : Base.tail(dxs))
+    flip_back(Δ::EntryCotangent) = (flipped_entry($op, x, Δ),)
+    return y, flip_back
+  end
+end
 
 function _symmetric_back(Δ, uplo)
   L, U, D = LowerTriangular(Δ), UpperTriangular(Δ), Diagonal(Δ)
@@ -804,12 +999,13 @@ end
 _symmetric_back(Δ::Diagonal, uplo) = Δ
 _symmetric_back(Δ::UpperTriangular, uplo) = collect(uplo == 'U' ? Δ : transpose(Δ))
 _symmetric_back(Δ::LowerTriangular, uplo) = collect(uplo == 'U' ? transpose(Δ) : Δ)
+# Otherwise nested AD projects the cotangents of the triangles of a `Symmetric` to `Symmetric`s.
+@adjoint _symmetric_back(Δ, uplo) = _symmetric_back(Δ, uplo), ΔΔ -> (Symmetric(ΔΔ, Symbol(uplo)), nothing)
+@adjoint _symmetric_back(Δ::Diagonal, uplo) = Δ, ΔΔ -> (ΔΔ, nothing)
 
-@adjoint function Symmetric(A::AbstractMatrix, uplo=:U)
+@_adjoint_keepthunks function Symmetric(A::AbstractMatrix, uplo=:U)
   S = Symmetric(A, uplo)
-  back(Δ::AbstractMatrix) = (_symmetric_back(Δ, S.uplo), nothing)
-  back(Δ::NamedTuple) = (_symmetric_back(Δ.data, S.uplo), nothing)
-  return S, back
+  return S, Δ -> (wrapper_cotangent(Δ -> _symmetric_back(Δ, S.uplo), Δ), nothing)
 end
 
 _extract_imag(x) = (x->complex(0, imag(x))).(x)
@@ -829,11 +1025,12 @@ function _hermitian_back(Δ::LinearAlgebra.AbstractTriangular, uplo)
   end
 end
 
-@adjoint function LinearAlgebra.Hermitian(A::AbstractMatrix, uplo=:U)
+@adjoint _hermitian_back(Δ, uplo) = _hermitian_back(Δ, uplo), ΔΔ -> (Hermitian(ΔΔ, Symbol(uplo)), nothing)
+@adjoint _hermitian_back(Δ::Diagonal, uplo) = _hermitian_back(Δ, uplo), ΔΔ -> (_hermitian_back(ΔΔ, uplo), nothing)
+
+@_adjoint_keepthunks function LinearAlgebra.Hermitian(A::AbstractMatrix, uplo=:U)
   H = Hermitian(A, uplo)
-  back(Δ::AbstractMatrix) = (_hermitian_back(Δ, H.uplo), nothing)
-  back(Δ::NamedTuple) = (_hermitian_back(Δ.data, H.uplo), nothing)
-  return H, back
+  return H, Δ -> (wrapper_cotangent(Δ -> _hermitian_back(Δ, H.uplo), Δ), nothing)
 end
 
 @adjoint convert(::Type{R}, A::LinearAlgebra.HermOrSym{T,S}) where {T,S,R<:Array} = convert(R, A),

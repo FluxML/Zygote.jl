@@ -21,6 +21,21 @@ end
 
 Pullback{S}(x) where S = Pullback{S,typeof(x)}(x)
 
+# A large record, kept on the heap: inline, it would be copied into the record of every caller, by
+# code that is slow to compile (#1817). `x` is untyped so that its entries are read without a copy.
+struct Boxed{T}
+  x::Any
+  Boxed(x::T) where T = new{T}(x)
+end
+
+unbox(x) = x
+unbox(b::Boxed{T}) where T = b.x::T
+
+const MAX_INLINE_RECORD = 256 # bytes
+
+# GPU arrays can store pointer-free records, including slots with inline union fields.
+isboxed(T) = !Base.datatype_pointerfree(T) && sizeof(T) > MAX_INLINE_RECORD
+
 typenodes(T::DataType) = 1 + sum(typenodes, T.parameters; init = 0)
 typenodes(T::Union) = typenodes(T.a) + typenodes(T.b)
 typenodes(T::UnionAll) = typenodes(Base.unwrap_unionall(T))
@@ -65,14 +80,14 @@ end
   return S <: Slot ? :($S(x)) : :x
 end
 
-# Records of straight-line code nest the pullback types of their callees. At second order these
+# Records of code without loops nest the pullback types of their callees. At second order these
 # grow to 10⁵ type nodes, whose inference takes most of the compile time (#1784). Past the
 # budget, the record goes untyped, for dynamic dispatch in the backward pass.
 const MAX_PULLBACK_NODES = 10_000
 
 @generated function bounded_pullback(::Type{F}, t::T) where {F,T}
-  P = typenodes(T) <= MAX_PULLBACK_NODES ? Pullback{F,T} : Pullback{F,Any}
-  return :($P(t))
+  typenodes(T) <= MAX_PULLBACK_NODES || return :(Pullback{F,Any}(t))
+  return isboxed(T) ? :(Pullback{F}(Boxed(t))) : :(Pullback{F}(t))
 end
 
 # Nested AD would otherwise transform these for the signature of every pullback it differentiates.
@@ -83,11 +98,14 @@ _pullback(::AContext, ::typeof(bounded_pullback), F, t) =
   bounded_pullback(F, t), Δ -> (nothing, nothing, _record_cotangent(Δ))
 _pullback(::AContext, ::typeof(branchy_pullback), F, t, loopy) =
   branchy_pullback(F, t, loopy), Δ -> (nothing, nothing, _record_cotangent(Δ), nothing)
+_pullback(::AContext, ::typeof(unbox), x) = unbox(x), Δ -> (nothing, Δ)
 
 typed_pullback(j::Pullback{S}) where S = Pullback{S}(map(unstack, j.t))
 
-needs_typed_pullback(::Type{<:Pullback{S,T}}) where {S,T} =
-  T === Tuple || (T <: Tuple && isconcretetype(T) && StackRef in fieldtypes(T))
+function needs_typed_pullback(@nospecialize(j))
+  T = j.parameters[2]
+  return T === Tuple || (T <: Tuple && isconcretetype(T) && StackRef in T.parameters)
+end
 
 struct CompileError
   T
@@ -102,7 +120,10 @@ end
 # interface2.jl
 
 # Wrappers
-_pullback(f, args...) = _pullback(Context(), f, args...)
+@inline function _pullback(f::F, args::Vararg{Any,N}) where {F,N}
+  y, back = _pullback(Context(), f, args...)
+  y, Δ -> unref(back(Δ))
+end
 
 tailmemaybe(::Nothing) = nothing
 tailmemaybe(x::Tuple) = unthunk_tangent(Base.tail(x))
@@ -110,7 +131,13 @@ tailmemaybe(x::Tuple) = unthunk_tangent(Base.tail(x))
 # unthunking is essentially an identity operation on a lazy value, but
 # `@adjoint unthunk_tangent(x) = unthunk_tangent(x), ȳ -> (ȳ,)` is not enough to make
 # nested AD work, so define
-@adjoint tailmemaybe(xs::Tuple) = tailmemaybe(xs), x̄s -> ((nothing, x̄s...),)
+@adjoint tailmemaybe(xs::Tuple) = tailmemaybe(xs), x̄s -> ((nothing, _unthunk_cotangent(Base.tail(xs), x̄s)...),)
+
+# A `Ref` is unthunked into a `ByRef`, whose uses add to the cotangent of the `Ref` in the context.
+_unthunk_cotangent(x, x̄) = x̄
+_unthunk_cotangent(::RefValue, x̄) = nothing
+@generated _unthunk_cotangent(x::Container, x̄::Container) =
+  _holds_ref(x) ? :(map(_unthunk_cotangent, x, x̄)) : :x̄
 
 
 """
@@ -162,7 +189,10 @@ julia> back([2.0, nothing])
 (2.0,)
 ```
 """
-@inline pullback(f::F, args::Vararg{Any,N}) where {F,N} = pullback(f, Context(), args...)
+@inline function pullback(f::F, args::Vararg{Any,N}) where {F,N}
+  y, back = _pullback(Context(), f, args...)
+  y, Δ -> unref(tailmemaybe(back(Δ)))
+end
 function pullback(f::F, cx::AContext, args::Vararg{Any,N}) where {F,N}
   y, back = _pullback(cx, f, args...)
   y, Δ -> tailmemaybe(back(Δ))
@@ -571,7 +601,7 @@ function pullback(f, ps::Params)
     end
     back(Δ)
     for p in ps
-      cache(cx)[p] = _maybe_unthunk(cache(cx)[p])
+      cache(cx)[p] = unref(_maybe_unthunk(cache(cx)[p]))
     end
     Grads(cx.cache, ps)
   end

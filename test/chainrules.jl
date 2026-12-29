@@ -3,7 +3,9 @@ using ChainRulesTestUtils
 using Zygote: ZygoteRuleConfig
 using LinearAlgebra
 using FillArrays: Fill
+using JLArrays: JLArray
 using LogExpFunctions: logaddexp
+using StaticArrays: SVector
 
 @testset "ChainRules integration" begin
     @testset "ChainRules basics" begin
@@ -279,6 +281,27 @@ using LogExpFunctions: logaddexp
         @test gradient(late_rule, 1.0) == (100.0,)
         @test gradient(late_rule_outer, 1.0) == (100.0,)
         @test gradient(late_configured_rule, 1.0) == (100.0,)
+
+        a = 2.0
+        scale(x) = a * x
+        sum_scale(x) = sum(scale, x)
+        @test gradient(sum_scale, [1.0]) == ([2.0],)
+        ChainRulesCore.rrule(::ZygoteRuleConfig, ::typeof(sum), ::typeof(scale), x::AbstractArray) =
+            sum(scale, x), Δ -> (NoTangent(), NoTangent(), fill(100Δ, size(x)))
+        @test gradient(sum_scale, [1.0]) == ([100.0],)
+
+        struct FirstIndex end
+        Base.to_index(::FirstIndex) = 1
+        read_first(x) = x[FirstIndex()]
+        view_first(x) = sum(view(x, FirstIndex()))
+        @test gradient(read_first, [1.0]) == ([1.0],)
+        @test gradient(view_first, [1.0]) == ([1.0],)
+        ChainRulesCore.rrule(::typeof(getindex), x::Vector, i::FirstIndex) =
+            x[i], Δ -> (NoTangent(), fill(100Δ, size(x)), NoTangent())
+        ChainRulesCore.rrule(::ZygoteRuleConfig, ::typeof(view), x::Vector, i::FirstIndex) =
+            view(x, i), Δ -> (NoTangent(), fill(200 * only(Δ), size(x)), NoTangent())
+        @test gradient(read_first, [1.0]) == ([100.0],)
+        @test gradient(view_first, [1.0]) == ([200.0],)
     end
 
     # issue #1204
@@ -291,6 +314,101 @@ using LogExpFunctions: logaddexp
             @test Zygote.gradient(x -> f_notimplemented(only(x)), (0.1,)) === (nothing,)
             @test Zygote.gradient(x -> f_notimplemented(only(x)), [0.1]) === (nothing,)
         end
+    end
+
+    @testset "scalar rules in broadcasts (#1814)" begin
+        guarded(x) = iszero(x) ? zero(x) : x^2 / x
+        @scalar_rule guarded(x) one(x)
+        x = [0.0, 0.5]
+        # JLArrays take the path of GPU broadcasts, with nested ones fused
+        for A in (identity, JLArray), T in (Float64, Float32)
+            xA = A(T.(x))
+            y, (dx,) = withgradient(x -> sum(guarded.(x)), xA)
+            @test y === T(0.5)
+            @test dx isa typeof(xA) && Array(dx) == [1, 1]
+            y, (dx,) = withgradient(x -> sum(2 .* guarded.(x .* x) .+ x), xA)
+            @test y === T(1)
+            @test dx isa typeof(xA) && Array(dx) == [1, 3]
+        end
+
+        # rules that aren't the derivative, to tell which is used
+        scaled(x, y) = x * y
+        @scalar_rule scaled(x, y) (10y, 100x)
+        handwritten(x) = x^2
+        ChainRulesCore.rrule(::typeof(handwritten), x::Real) =
+            x^2, Δ -> (NoTangent(), @thunk(100.0 * Δ))
+        configured(x) = x^2
+        ChainRulesCore.rrule(::RuleConfig{>:HasReverseMode}, ::typeof(configured), x::Real) =
+            x^2, Δ -> (NoTangent(), 100Δ)
+        for A in (identity, JLArray)
+            x, y = A([1.0, 2.0]), A([3.0, 4.0])
+            @test map(Array, gradient((x, y) -> sum(scaled.(x, y)), x, y)) == ([30, 40], [100, 200])
+            dx, dy = gradient((x, y) -> sum(scaled.(x, y)), x, 3.0)
+            @test Array(dx) == [30, 30] && dy == 300
+            @test Array(gradient(x -> sum(scaled.(x, 3)), x)[1]) == [30, 30]
+            @test Array(gradient(x -> sum(configured.(x)), x)[1]) == [100, 100]
+            # the rule's `Float64` doesn't leak
+            y, (dx,) = withgradient(x -> sum(handwritten.(x)), A([1f0, 2f0]))
+            @test y === 5f0
+            @test eltype(dx) == Float32 && Array(dx) == [100, 100]
+        end
+
+        # integer values stay so
+        halved(x) = 2x
+        ChainRulesCore.rrule(::typeof(halved), x::Real) = 2x, Δ -> (NoTangent(), Δ / 2)
+        y, back = pullback(x -> halved.(x), [1, 2])
+        @test y isa Vector{Int} && y == [2, 4]
+        @test back([1.0, 1.0]) == ([0.5, 0.5],)
+
+        # complex, neither holomorphic nor real-valued
+        mixed(z, x) = conj(z) * x
+        ChainRulesCore.rrule(::typeof(mixed), z::Complex, x::Real) =
+            conj(z) * x, Δ -> (NoTangent(), 10 * conj(Δ) * x, 10 * real(conj(Δ) * conj(z)))
+        z, x, Δ = [1.0 + 2im, 3.0 - 1im], [2.0, -1.0], [1.0 - 1im, 2.0 + 3im]
+        y, back = pullback((z, x) -> mixed.(z, x), z, x)
+        @test y == conj.(z) .* x
+        dz, dx = back(Δ)
+        @test dz ≈ 10 .* conj.(Δ) .* x
+        @test dx ≈ 10 .* real.(conj.(Δ) .* conj.(z))
+
+        # a rule defined later, and an opted out one
+        late(x) = x^2
+        glate(x) = gradient(x -> sum(late.(x)), x)[1]
+        @test glate([1.0, 2.0]) == [2, 4]
+        ChainRulesCore.rrule(::typeof(late), x::Real) = late(x), Δ -> (NoTangent(), 100Δ)
+        @test glate([1.0, 2.0]) == [100, 100]
+        ChainRulesCore.@opt_out rrule(::typeof(late), x::Float64)
+        @test glate([1.0, 2.0]) == [2, 4]
+
+        # ChainRules' own, where ForwardDiff's derivative is `NaN`
+        @test gradient((x, y) -> sum(hypot.(x, y)), [0.0, 3.0], [0.0, 4.0])[1] ≈ [0, 0.6]
+
+        # without cotangents, the backward pass ends there
+        rounded(x) = round(x)
+        @scalar_rule rounded(x) true
+        constant(x) = x^2
+        @non_differentiable constant(::Any)
+        for A in (identity, JLArray)
+            x = A([0.3, 1.7])
+            @test Array(gradient(x -> sum(rounded.(x)), x)[1]) == [1, 1]
+            @test gradient(x -> sum(constant.(x)), x) == (nothing,)
+            @test gradient(x -> sum(abs2, constant.(x)), complex(x)) == (nothing,)
+            @test gradient(x -> sum(floor.(x)), x) == (nothing,)
+        end
+
+        # a function that `Dual`s make type unstable
+        y, (dx,) = withgradient(x -> sum((x -> x > 0 ? x : 0.0).(x)), [-1.0, 2.0])
+        @test y === 2.0
+        @test something.(dx, 0.0) == [0, 1]
+
+        @test Zygote.hessian(x -> sum(guarded.(x) .^ 2), [0.5, 1.0]) ≈ [2 0; 0 2]
+    end
+
+    @testset "functions without a scalar rule are inlined in broadcasts (#1844)" begin
+        huber(e, δ) = ifelse(e < δ, e * e / 2, δ * (e - δ / 2))
+        code, _ = only(code_typed(Zygote.dual_function(huber), (Float32, Float32)))
+        @test !any(ex -> Meta.isexpr(ex, :invoke), code.code)
+        @test gradient(e -> sum(huber.(e, 0.5f0)), [0.2f0, 2f0]) == ([0.2f0, 0.5f0],)
     end
 
     # https://github.com/FluxML/Zygote.jl/issues/1234
@@ -310,6 +428,59 @@ using LogExpFunctions: logaddexp
         @test_throws MethodError pullback(h_ambig, 1, 2)
       end
     end
+end
+
+struct Moments{T}; μ::T; σ::T; end
+struct Moments32; μ::Float32; σ::Float32; end
+moments(μ, σ) = Moments(μ, σ)
+logdensity(d, y) = -abs2((y - d.μ) / d.σ) / 2
+momentsrule(d, y) = d.μ^2 * y + d.σ
+ChainRulesCore.rrule(::typeof(momentsrule), d::Moments, y) =  # not the derivative, to tell if it is used
+  momentsrule(d, y), Δ -> (NoTangent(), Tangent{typeof(d)}(μ = 100Δ, σ = 10Δ), 7Δ)
+
+# JLArrays take the path of GPU broadcasts, in forward mode, which leaked its `Dual`s here. #1116
+@testset "GPU broadcasts of structs" begin
+  same(a, b) = b === nothing ? a === nothing || iszero(a) : a ≈ b
+  same(a::Union{Tuple, NamedTuple}, b::Union{Tuple, NamedTuple}) = keys(a) == keys(b) && all(map(same, Tuple(a), Tuple(b)))
+  same(a::JLArray, b::Array) = all(map(same, Array(a), b))
+  jl(x) = x isa Array ? JLArray(x) : x
+  μ, σ, y = Float32[0.1, 0.2, 0.3], Float32[0.5, 0.7, 0.9], Float32[1, 2, 3]
+  z = ComplexF32[1 + 2im, 3 - im, -im]
+  shift(d, v, s) = Moments(d.μ + v * s, d.σ)
+  for (f, args...) in [
+      ((μ, σ, y) -> (d = moments.(μ, σ); sum(logdensity.(d, y))), μ, σ, y),
+      ((μ, z) -> (d = ((μ, z) -> (a = (z, 2), b = Moments(SVector(μ, 2μ), SVector(μ, 1)))).(μ, z);
+                  sum((d -> abs2(d.a[1]) * d.a[2] * sum(d.b.μ .* d.b.σ)).(d))), μ, z),
+      # fields that must be of one type
+      ((d, y, s) -> sum(d -> d.μ^2 * d.σ, shift.(d, y', s)), Moments.(μ, σ), y, 0.1f0),
+      # other arguments than arrays of the size of the output, and a captured variable
+      ((r, a, c, y) -> sum(((r, a, y) -> logdensity(r, y) * a.μ * c.σ).(Ref(r), a, y)),
+       Moments(1f0, 2f0), [Moments(5f0, 6f0)], Moments(7f0, 8f0), y),
+      ((μ, σ, y) -> sum(momentsrule.(Moments.(μ, σ), y)), μ, σ, y),
+    ]
+    @test all(map(same, gradient(f, map(jl, args)...), gradient(f, args...)))
+  end
+
+  d, back = pullback((μ, σ) -> moments.(μ, σ), jl(μ), jl(σ))
+  @test d isa JLArray{Moments{Float32}} && Array(d) == moments.(μ, σ)
+  for Δ in (Moments(1f0, 2f0), (μ = 1f0, σ = 2f0), Tangent{Moments}(μ = 1f0, σ = 2f0))
+    @test map(Array, @inferred(back(jl(fill(Δ, 3))))) == (ones(3), fill(2, 3))
+  end
+  @test map(Array, back(jl(fill((μ = nothing, σ = 2f0), 3)))) == (zeros(3), fill(2, 3))
+  @test map(Array, back(jl(fill((μ = Inf32, σ = 2f0), 3)))) == (fill(Inf, 3), fill(2, 3))
+  @test_throws "cannot pull back a cotangent" back(jl(ones(Float32, 3)))
+  @test gradient(μ -> sum(d -> d.σ, (μ -> Moments(μ > 0.1f0, true)).(μ)), jl(μ)) == (nothing,)
+
+  # no spurious zero, as if the node had no input with a partial, when fused
+  @test Array(gradient(μ -> sum((d -> sqrt(d.μ)).(moments.(μ .* 1, 1f0))), jl([0f0]))[1]) == [Inf]
+
+  # fields that can't hold `Dual`s
+  d, back = pullback(μ -> Moments32.(μ, 1f0), jl(μ))
+  @test Array(d) == Moments32.(μ, 1f0)
+  @test_throws "cannot differentiate the broadcast" back(jl(fill((μ = 1f0, σ = 1f0), 3)))
+  @test (@test_logs (:warn, r"x\.μ, x\.σ") gradient(d -> sum(d -> d.μ * d.σ, d), d)) == (nothing,)
+  d = jl(Union{Nothing, Moments{Float32}}[Moments(1f0, 2f0), nothing])
+  @test (@test_logs (:warn, r"of several types") gradient(d -> sum(d -> d === nothing ? 0f0 : d.μ, d), d)) == (nothing,)
 end
 
 @testset "ChainRulesCore.rrule_via_ad" begin
@@ -443,6 +614,78 @@ end
     @test Zygote.wrap_chainrules_input([2.0; 4.0]) == [2.0; 4.0]
     @test Zygote.wrap_chainrules_input([[2.0; 4.0], [1.0; 3.0]]) == [[2.0; 4.0], [1.0; 3.0]]
     @test Zygote.wrap_chainrules_input([nothing; 4.0]) == [0.0; 4.0] # ChainRules uses the numeric zero where possible
+end
+
+@testset "rules for mutable objects (#1111)" begin
+    mutable struct MutRule; x; end
+    square(p) = p.x^2
+    ChainRulesCore.rrule(::typeof(square), p::MutRule) =
+        p.x^2, Δ -> (NoTangent(), Tangent{MutRule}(x = 2p.x * Δ))
+    half(p) = MutRule(p.x / 2)
+    ChainRulesCore.rrule(::typeof(half), p::MutRule) = MutRule(p.x / 2), Δ -> (NoTangent(), Δ / 2)
+
+    # the gradient given by a rule adds to that of the fields
+    @test gradient(p -> square(p) + p.x, MutRule(3.0)) == ((x = 7.0,),)
+    @test gradient(q -> square(q.a) + 2q.a.x, (a = MutRule(3.0),)) == ((a = (x = 8.0,),),)
+    @test gradient(p -> sum(i -> isodd(i) ? square(p) : p.x, 1:3), MutRule(3.0)) == ((x = 13.0,),)
+    @test gradient(p -> (h = half(p); h.x^2 + h.x + p.x), MutRule(3.0)) == ((x = 3.0,),)
+
+    ref = Ref{Any}((x = 1.0, y = nothing))
+    for t in (Zygote.wrap_chainrules_input(ref), Zygote.z2d(ref, nothing))
+        @test t isa Tangent
+        @test t.x == 1.0
+        @test ChainRulesCore.backing(canonicalize(t)).x == 1.0
+        @test 2t == Tangent{Any}(x = 2.0, y = ZeroTangent())
+        @test typeof(t + t) == typeof(t)
+        @test Zygote.unref(Zygote.wrap_chainrules_output([t + 2t])) == [(x = 3.0, y = nothing)]
+    end
+end
+
+# How a rule or adjoint gives the cotangent of a mutable object `y` on to its arguments
+mutable struct MutArg; x; end
+for r in (:adjoint, :rrule)
+    same, copied, plus, rebuilt, copies = Symbol.((:same_, :copied_, :plus_, :rebuilt_, :copies_), r)
+    @eval begin
+        $same(p) = p
+        $rebuilt(p) = p
+        $copied(p) = MutArg(p.x)
+        $plus(p, q) = MutArg(p.x + q.x)
+        $copies(ps) = map($copied, ps)
+    end
+end
+Zygote.@adjoint same_adjoint(p) = p, Δ -> (Δ,)
+Zygote.@adjoint copied_adjoint(p) = MutArg(p.x), Δ -> (Δ,)
+Zygote.@adjoint plus_adjoint(p, q) = MutArg(p.x + q.x), Δ -> (Δ, Δ)
+Zygote.@adjoint copies_adjoint(ps) = [MutArg(p.x) for p in ps], Δ -> (Δ,)
+ChainRulesCore.rrule(::typeof(same_rrule), p::MutArg) = p, Δ -> (NoTangent(), Δ)
+ChainRulesCore.rrule(::typeof(copied_rrule), p::MutArg) = MutArg(p.x), Δ -> (NoTangent(), Δ)
+ChainRulesCore.rrule(::typeof(plus_rrule), p::MutArg, q::MutArg) = MutArg(p.x + q.x), Δ -> (NoTangent(), Δ, Δ)
+ChainRulesCore.rrule(::typeof(copies_rrule), ps::Vector) = [MutArg(p.x) for p in ps], Δ -> (NoTangent(), Δ)
+ChainRulesCore.rrule(::typeof(rebuilt_rrule), p::MutArg) = p, Δ -> (NoTangent(), Tangent{MutArg}(x = Δ.x))
+doubled(p) = p
+ChainRulesCore.rrule(::typeof(doubled), p::MutArg) = p, Δ -> (NoTangent(), Tangent{MutArg}(x = 2Δ.x))
+
+@testset "cotangent of a mutable object passed on by an $name" for (name, same, copied, plus, copies) in (
+        ("adjoint", same_adjoint, copied_adjoint, plus_adjoint, copies_adjoint),
+        ("rrule", same_rrule, copied_rrule, plus_rrule, copies_rrule))
+    p = MutArg(3.0)
+    @test gradient(p -> same(p).x^2 + same(p).x + p.x, p) == ((x = 8.0,),)
+    @test gradient(p -> copied(p).x^2 + copied(p).x + same(p).x, p) == ((x = 8.0,),)
+    @test gradient(p -> copied(p).x^2 + p.x, p) == ((x = 7.0,),)
+    @test gradient(q -> copied(q.a).x^2 + q.a.x, (a = p,)) == ((a = (x = 7.0,),),)
+    @test gradient(x -> copied(MutArg(x)).x^2, 3.0) == (6.0,)
+    @test gradient(p -> plus(p, p).x^2, p) == ((x = 24.0,),)
+    @test gradient((p, q) -> plus(p, q).x^2 + p.x + 2q.x, p, MutArg(1.0)) == ((x = 9.0,), (x = 10.0,))
+    @test gradient(ps -> copies(ps)[1].x^2 + ps[1].x, [p]) == ([(x = 7.0,)],)
+    @test gradient(x -> gradient(p -> copied(p).x^3 + same(p).x^2, MutArg(x))[1].x, 2.0) == (14.0,)
+end
+
+@testset "rebuilt cotangent of a mutable argument that is returned" begin
+    @test gradient(p -> rebuilt_rrule(p).x^2 + p.x, MutArg(3.0)) == ((x = 7.0,),)
+    @test gradient(x -> rebuilt_rrule(MutArg(x)).x^2, 3.0) == (6.0,)
+    # `Δ` is also given to `q`, which doesn't change
+    @test gradient((p, q) -> plus_adjoint(doubled(p), q).x^2, MutArg(3.0), MutArg(1.0)) == ((x = 16.0,), (x = 8.0,))
+    @test gradient((p, q) -> plus_rrule(q, doubled(p)).x^2, MutArg(3.0), MutArg(1.0)) == ((x = 16.0,), (x = 8.0,))
 end
 
 @testset "Lazy" begin

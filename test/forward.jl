@@ -46,3 +46,7 @@ end == 0
   mul!(B, A, A)
   sum(B)
 end == 6
+
+# types with a `where` (#1509)
+@test D(x -> x isa (Union{T,Nothing} where T<:Real) ? 2x : x, 1.0) == 2
+@test D(x -> x isa (Union{T,Nothing} where T<:typeof(x)) ? 2x : x, 1.0) == 2

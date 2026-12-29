@@ -59,6 +59,11 @@ y, back = @test_inferred pullback(f, 5)
 y, back = @test_inferred pullback(Core._apply, +, (1, 2, 3))
 @test_inferred back(1)
 
+@testset "inference through nested splats (#1810)" begin
+  product(x, y) = *(x, (x, y)...)
+  @test @inferred(gradient((xs...) -> product(xs...), 2.0, 2.5)) == (10.0, 4.0)
+end
+
 @testset "oftype pullback (#1751)" begin
   f(x, y) = sin(x) * cos(y) + x * oftype(x, y)
   for y in (2.0, 2.0f0)
@@ -88,6 +93,27 @@ straight(x, y) = sin(x) * cos(y) + x * y
 _, sback = Zygote._pullback(Context(), straight, 0.5, 2.0)
 @test Zygote.Pullback{typeof(sback).parameters[1], Any}(sback.t)(1.0) == sback(1.0)
 @test gradient(x -> gradient(straight, x, 2.0)[1], 0.5)[1] ≈ -sin(0.5) * cos(2.0)
+
+# #1817: large records are kept on the heap, unless they are pointer-free
+@testset "boxed records" begin
+  record(back) = fieldtype(typeof(back), :t)
+  @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, (ntuple(float, 64), [1.0]))) <: Zygote.Boxed
+  @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, ntuple(float, 64))) == NTuple{64,Float64}
+  slots = (ntuple(float, 64), Zygote.Slot{Union{Nothing,Float64}}(1.0))
+  @test record(Zygote.bounded_pullback(Tuple{typeof(sin)}, slots)) === typeof(slots)
+
+  power5(v) = v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2]
+  power5(v, double) = (double && (v = 2v); v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2] * v[1] * v[2])
+  v = [0.5, 2.0]
+  ∇ = [5 * 0.5^4 * 2.0^5, 5 * 0.5^5 * 2.0^4]
+  _, back = @inferred Zygote._pullback(Context(), power5, v)
+  @test record(back) <: Zygote.Boxed
+  @test @inferred(back(1.0))[2] ≈ ∇
+  _, back = @inferred Zygote._pullback(Context(), power5, v, true)
+  @test record(back) <: Zygote.Boxed
+  @test gradient(power5, v, true)[1] ≈ 2^10 * ∇
+  @test gradient(v -> gradient(power5, v)[1][1], v)[1] ≈ [20 * 0.5^3 * 2.0^5, 25 * 0.5^4 * 2.0^4]
+end
 
 # #1784: in explicit mode, a function of types alone is a constant
 n, cback = Zygote._pullback(Context(), fieldcount, ComplexF64)
@@ -320,8 +346,119 @@ end
 
 
     # Const properties on modules should be lowered as-is (not differentiated)
-    @test gradient(usesmod, 1)[1] == 1.0 broken=VERSION >= v"1.12"
-    @test @inferred(gradient(usesmod, 1))[1] == 1.0 broken=VERSION >= v"1.12"
+    @test @inferred(gradient(usesmod, 1))[1] == 1.0
+end
+
+module Qualified
+double(x) = 2x
+const w = [1.0, 2.0]
+v = [3.0, 4.0]
+const scale = 2.0
+struct Reading
+  x::Float64
+end
+Base.getproperty(r::Reading, s::Symbol, order::Symbol) = 2getfield(r, s, order)
+Base.getproperty(r::Reading, s::String) = getfield(r, Symbol(s))
+module Nested
+triple(x) = 3x
+end
+end
+
+# The gradient of `M.f(x)` is that of `f(x)`, and as well inferred.
+@testset "qualified names (#1817)" begin
+  x = [5.0, 6.0]
+  @test @inferred(gradient(x -> sum(Qualified.double(x)), x)) == ([2.0, 2.0],)
+  @test @inferred(gradient(x -> sum(Qualified.Nested.triple(x)), x)) == ([3.0, 3.0],)
+  @test @inferred(gradient(x -> sum(Qualified.w .* Qualified.double.(x)), x)) == (2 * Qualified.w,)
+  @test gradient(x -> sum(Qualified.v .* x), x) == (Qualified.v,)
+  @test @inferred(gradient(t -> Base.getindex(t, 1), (1.0, 2f0))) == ((1.0, nothing),)
+  @test gradient(z -> Base.getfield(z, 1), 1.0 + 2.0im) == (1.0 + 0.0im,)
+  ordered(x) = Base.getproperty(Qualified.Reading(x), :x, :not_atomic)
+  @test withgradient(ordered, 2.0) == (val=4.0, grad=(2.0,))
+  @test gradient(x -> Base.getproperty(Qualified.Reading(x), "x"), 2.0) == (1.0,)
+
+  gs = gradient(() -> sum(Qualified.w .* x) + sum(Qualified.v .* x), Params([Qualified.w, Qualified.v]))
+  @test gs[Qualified.w] == gs[Qualified.v] == x
+
+  # A saved stream must survive a later redirection of Base.stdout.
+  ir = Zygote.IRTools.IR()
+  saved = push!(ir, Zygote.xcall(Base, :getproperty, Base, QuoteNode(:stdout)))
+  use = push!(ir, Zygote.xcall(Base, :identity, saved))
+  Zygote.resolve_globals!(ir, Base.get_world_counter(), GlobalRef[])
+  @test ir[use].expr.args[2] == saved
+
+  if isdefined(Base, :lookup_binding_partition)
+    scaled(x) = Qualified.scale * x
+    @test gradient(scaled, 2.0) == (2.0,)
+    @eval Qualified const scale = 3.0
+    @test Base.invokelatest(withgradient, scaled, 2.0) == (val=6.0, grad=(3.0,))
+
+    late(x) = Qualified.Nested.cube(x)
+    @test_throws UndefVarError gradient(late, 2.0)
+    @eval Qualified.Nested cube(x) = x^3
+    @test Base.invokelatest(withgradient, late, 2.0) == (val=8.0, grad=(12.0,))
+  end
+end
+
+# Methods of modules such as those of JLLs are interpreted. Since Julia 1.12 they then hold their code
+# uncompressed, which IRTools before 0.4.27 let the generators overwrite.
+module Interpreted
+Base.Experimental.@compiler_options compile=min optimize=0 infer=false
+double(x) = 2x
+triple(x) = 3x
+end
+
+@testset "differentiating interpreted methods leaves their code intact (#1831)" begin
+  for (f, dx, D) in ((Interpreted.double, 2.0, f -> gradient(f, 1.0)[1]),
+                     (Interpreted.triple, 3.0, f -> Zygote.pushforward(f, 1.0)(1.0)))
+    # Interpret `f` before the generators see it, so keep `D` from being inferred ahead of time.
+    Base.invokelatest(f, 1.0)
+    source() = copy(Base.uncompressed_ast(only(methods(f)))).code
+    code = source()
+    @test Base.invokelatest(D, f) == dx
+    # Calling `f` with its code overwritten can crash.
+    @test source() == code && Base.invokelatest(f, 1.0) == dx
+  end
+end
+
+# Differentiating the check of the keyword names would compile again for each set of names
+@testset "keyword calls (#1821)" begin
+  kw(x; a = 1, b = 2) = a * b * x
+  @test gradient(x -> kw(x; a = 3), 1.0) == (6.0,)
+  @test gradient((x, a) -> kw(x; b = 4, a), 1.0, 3.0) == (12.0, 4.0)
+  @test_throws MethodError gradient(x -> kw(x; c = 3), 1.0)
+
+  m = only(filter(methods(Zygote._pullback)) do m
+    m.sig == Tuple{typeof(Zygote._pullback), Zygote.AContext, Any, Vararg{Any}}
+  end)
+  sigs = [Base.unwrap_unionall(mi.specTypes).parameters for mi in Base.specializations(m)]
+  @test any(p -> p[3] === typeof(Core.kwcall), sigs)
+  @test !any(p -> p[3] === typeof(Base.diff_names), sigs)
+end
+
+# Differentiating the construction of these types would add a specialization of `_pullback` on every call
+@testset "types with `where` (#1509)" begin
+  bounded(x) = Array{T,N} where {Int<:T<:Real, N}
+  nested(x) = Vector{S} where {T<:Real, S<:AbstractArray{T}}
+  static(x::Vector{T}) where T = Vector{<:T}
+  dynamic(x) = (T = eltype(x); Vector{>:T})
+  isnum(x) = x isa AbstractArray{<:Number} ? sum(abs2, x) : zero(eltype(x))
+  kw(x; y::AbstractArray{<:Number}) = sum(x .* y)
+  annotated(x) = kw(x; y = x)
+  x = [1.0, 2.0]
+
+  m = only(filter(methods(Zygote._pullback)) do m
+    m.sig == Tuple{typeof(Zygote._pullback), Zygote.AContext, Any, Vararg{Any}}
+  end)
+  nspecializations() = count(_ -> true, Base.specializations(m))
+  for f in (bounded, nested, static, dynamic, isnum, annotated)
+    @test Zygote._pullback(Context(), f, x)[1] == f(x)
+    n = nspecializations()
+    Zygote._pullback(Context(), f, x)
+    @test nspecializations() == n
+  end
+  @test gradient(isnum, x) == gradient(annotated, x) == (2x,)
+  @test gradient(x -> sum(abs2, gradient(isnum, x)[1]), x) == (8x,)
 end
 
 @testset "`getproperty` generator is not compiled per field name" begin
@@ -502,6 +639,20 @@ calls_later_helper_1680(x) = later_helper_1680(x)
   @test back.t isa Tuple{Zygote.Pullback{Tuple{typeof(later_helper_1680), Float64}}}
 end
 
+calls_missing_helper_1822(x) = missing_helper_1822(x)
+@test_throws UndefVarError gradient(calls_missing_helper_1822, 1.0)
+missing_helper_1822(x) = 17x
+
+@testset "gradients after defining a missing function" begin
+  if !isdefined(Base, :lookup_binding_partition)
+    @test_throws "Zygote.refresh()" gradient(calls_missing_helper_1822, 1.0)
+    Zygote.refresh()
+  end
+  @test Base.invokelatest(gradient, calls_missing_helper_1822, 1.0) == (17.0,)
+  _, back = Base.invokelatest(Zygote._pullback, Context(), calls_missing_helper_1822, 1.0)
+  @test back.t isa Tuple{Zygote.Pullback{Tuple{typeof(missing_helper_1822), Float64}}}
+end
+
 @testset "gradients through code compiled during precompilation" begin
   mktempdir() do dir
     mkpath(joinpath(dir, "ZygotePrecompile1680", "src"))
@@ -573,6 +724,18 @@ end
     @test [string(decompose(side)[2]) for side in sides] == uncached
   end
 
+  @testset "generated code" begin
+    Δ = Float64
+    J = Zygote.Pullback{T,Tuple{}}
+    generate(world = w) = Zygote._callable_pullback_generator(world, LineNumberNode(1), J, Δ)
+    Zygote.clear_decompositions!()
+    code = generate()
+    @test Zygote.cached_code(Tuple{J,Δ}, w) !== nothing
+    reference = string(code.code)
+    empty!(code.code)
+    @test string(generate().code) == reference
+  end
+
   @testset "worlds" begin
     w0 = w
     Core.eval(@__MODULE__, :(bump_decomposition_world() = 1))
@@ -609,7 +772,8 @@ end
       @test gradient(branchy_decomposition, 2.0, 3) == (12.0, nothing)
       @test gradient(branchy_decomposition, -2.0, 3) == (-12.0, nothing)
       w = [2.0]
-      @test gradient(() -> branchy_decomposition(w[1], 3), Params([w]))[w] == [12.0]
+      gs = @test_deprecated gradient(() -> branchy_decomposition(w[1], 3), Params([w]))
+      @test gs[w] == [12.0]
     end
   end
 end

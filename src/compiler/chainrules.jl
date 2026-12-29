@@ -4,9 +4,18 @@
 @inline ZygoteRules.unthunk_tangent(x::NTuple{N,Union{Nothing,Number}}) where N = x
 @inline ZygoteRules.unthunk_tangent(x::AbstractArray{<:Number,N}) where N = x
 @inline ZygoteRules.unthunk_tangent(x::AbstractArray) = map(unthunk_tangent, x)
-@inline ZygoteRules.unthunk_tangent(r::Base.RefValue) = r[] = unthunk_tangent(r[])
 ZygoteRules.unthunk_tangent(d::IdDict) = IdDict([unthunk_tangent(k) => unthunk_tangent(v) for (k, v) in d])
 @non_differentiable unthunk_tangent(::IdDict)
+# In place, as the cotangent of a dictionary has to stay the one in the cache, see `grad_mut`.
+# With values of another type there are no thunks.
+function ZygoteRules.unthunk_tangent(d::Dict{<:Any,Any})
+  for (k, v) in d
+    v isa Number && continue
+    dv = unthunk_tangent(v)
+    dv === v || (d[k] = dv)
+  end
+  return d
+end
 
 
 struct ZygoteRuleConfig{CTX<:AContext} <: RuleConfig{Union{HasReverseMode,NoForwardsMode}}
@@ -23,8 +32,9 @@ _is_rrule_redispatcher(m::Method) = m.sig == Tuple{typeof(rrule), RuleConfig, Va
 For a type-tuple `T` e.g. `Tuple{typeof(f), Int, Float64}`, checks if there is a `rrule` defined for it.
 Excluding the generic fallback.
 The first return value is `true` if the `rrule` exists, `false` otherwise.
-If it does not, then the second argument is a list of edges to attach to the CodeInfo for a generated function,
-such that if a suitable rule is defined later, the generated function will recompile.
+The second is a list of edges to attach when the generated function bypasses `rrule`,
+so that defining a more specific rule later triggers recompilation.
+The third is the selected rule's metadata, or `nothing` if absent or ambiguous.
 """
 function has_chain_rrule(T, world)
   config_T, arg_Ts = Iterators.peel(T.parameters)
@@ -67,25 +77,14 @@ function has_chain_rrule(T, world)
   # It can be seen that checking if it matches is the correct way to decide if we should use the rrule or not.
 
 
-  if !is_ambig && matching_cr_sig(no_rrule_m, rrule_m)  # Not ambiguous, and opted-out.
-    # Return the instance for configured_rrule_m, which is invalidated if a configured rule
-    # is added, and for rrule_m, which is invalidated if an unconfigured rule is added
-    # (the redispatcher instance is never inferred, so it has no backedge to rrule_m).
-    # Do not need an edge for `no_rrule` as no addition of methods to that can cause this
-    # decision to need to be revisited (only changes to `rrule`), since we are already not
-    # using the rrule, so not using more rules wouldn't change anything.
-    edges = rrule_m === configured_rrule_m ? (rrule_m.instance,) :
-      (configured_rrule_m.instance, rrule_m.instance)
-    return false, edges
-  else
-    # Either is ambiguous, and we should try to use it, and then error
-    # or we are uses a rrule, no need to add any edges for `rrule`, as it will generate 
-    # code with natural edges if a new method is defined there.
-    # We also do not need an edge to `no_rrule`, as any time a method is added to `no_rrule`
-    # a corresponding method is added to `rrule` (to return `nothing`), thus we will already
-    # be revisiting this decision when a new opt-out is added.
-    return true, ()
-  end
+  is_ambig && return true, (), nothing  # Let the call to rrule report the ambiguity.
+
+  # When we bypass the redispatcher it has no inferred backedge to the unconfigured
+  # rule, so track both. An opt-out also defines an rrule and invalidates these edges.
+  edges = rrule_m === configured_rrule_m ? (rrule_m.instance,) :
+    (configured_rrule_m.instance, rrule_m.instance)
+  matching_cr_sig(no_rrule_m, rrule_m) && return false, edges, nothing
+  return true, edges, rrule_m
 end
 
 matching_cr_sig(t, s) = matching_cr_sig(t.method.sig, s.method.sig)
@@ -174,10 +173,10 @@ Convert `dx` from the format Zygote uses internally to differentials types Chain
   # This produces Tangent{Any} since it does not get to see the primal, `x`.
   ChainRulesCore.Tangent{Any, typeof(xp)}(xp)
 end
-# For mutable types, including x=Ref(1), Zygote makes Ref{Any}(::NamedTuple)
-@inline wrap_chainrules_input(dx::Ref) = wrap_chainrules_input(dx[])
 # For arrays, whitelist the safe ones, but always look inside Any[]:
 @inline wrap_chainrules_input(dxs::AbstractArray{<:Number}) = dxs
+# From `x[i]`, which rules may pass to BLAS or an FFT
+@inline wrap_chainrules_input(dx::ChainRules.OneElement{<:Number}) = _dense(dx)
 @inline wrap_chainrules_input(dxs::AbstractArray{<:AbstractArray{<:Number}}) = dxs
 @inline wrap_chainrules_input(dxs::AbstractArray{<:Union{Nothing,T}}) where T <: Number = map(x -> x === nothing ? zero(T) : x, dxs)
 @inline wrap_chainrules_input(dxs::AbstractArray) = map(wrap_chainrules_input, dxs)
@@ -243,9 +242,12 @@ end
 The pullback of a rule of numbers, such as `inv` or `-`. Given a thunk, it returns
 thunks sharing one evaluation of `back`, so that the incoming cotangent is not computed
 if those of the arguments are dropped, being those of constants (#1741).
+
+The type parameter is the type of the field, as Adapt assumes when it rebuilds a callable
+struct for a GPU broadcast, as in that of a `Fill` (#1790).
 """
-struct ScalarZBack{F} <: Function
-  back::ZBack{F}
+struct ScalarZBack{B<:ZBack} <: Function
+  back::B
 end
 @inline (s::ScalarZBack)(dy) = s.back(dy)
 (s::ScalarZBack)(dy::AbstractThunk) = defer_pullback(s.back, dy)
@@ -258,12 +260,38 @@ The pullback is appropriately wrapped up to follow Zygote conventions.
 """
 @inline function chain_rrule(config, f, args...)
   y, back = rrule(config, f, args...)
-  return y, zback(back, args)
+  return y, zback(back, args, y, config)
 end
 
 zback(back, args) = ZBack(back)
 # Functions, types and `Val`s for e.g. `literal_pow(^, x, Val(2))` and `convert(T, x)`.
 zback(back, ::Tuple{Vararg{Union{Number,Function,Type,Val}}}) = ScalarZBack(ZBack(back))
+zback(back, args, y, config) =
+  _is_mutable_struct(y) ? AliasZBack(zback(back, args), map(x -> x === y, args), y, config.context) : zback(back, args)
+
+@generated _is_mutable_struct(::T) where {T} =
+  ismutabletype(T) && !(T <: Union{Number,AbstractArray,AbstractDict,AbstractString,Symbol,Type,Module})
+
+"""
+  AliasZBack(back, alias, y, cx) <: Function
+
+The pullback of a rule that returns a mutable object `y`, which is the `i`-th argument if `alias[i]`.
+What the rule gives for that argument then takes the place of the cotangent it got, as both are
+for the same object.
+"""
+struct AliasZBack{B,N,Y,C} <: Function
+  back::B
+  alias::NTuple{N,Bool}
+  y::Y
+  cx::C
+end
+(s::AliasZBack)(dy) = s.back(dy)
+function (s::AliasZBack)(dy::Ref)
+  ȳ = unthunk_tangent(dy)
+  dxs = s.back(ȳ)
+  dxs === nothing && return nothing
+  return map((is_y, dx) -> is_y && dx isa NamedTuple ? replace_cotangent(s.cx, s.y, ȳ, dx) : dx, (false, s.alias...), dxs)
+end
 
 
 """
@@ -274,7 +302,10 @@ As per [`chain_rrule`](@ref) but with support for kwargs.
 """
 @inline function chain_rrule_kw(config, kwf, kwargs, f, args...)
   y, back = rrule(config, f, args...; kwargs...)
-  zb = zback(back, args)
+  return y, kw_pullback(zback(back, args, y, config))
+end
+
+@inline function kw_pullback(zb)
   function kw_zpullback(dy)
     dxs = zb(dy)
     if dxs === nothing  # if dxs is nothing, then all partiaols are nothing
@@ -284,7 +315,7 @@ As per [`chain_rrule`](@ref) but with support for kwargs.
       return (nothing, nothing, dxs...)  # first two nothings are for kwfunc and kwargs
     end
   end
-  return y, kw_zpullback
+  return kw_zpullback
 end
 
 function ChainRulesCore.rrule_via_ad(config::ZygoteRuleConfig, f_args...; kwargs...)
@@ -416,4 +447,4 @@ z2d(dx::NamedTuple{L,S}, primal::AbstractDict) where {L,S<:Tuple{Vararg{Union{Nu
   end
 end
 
-z2d(dx::Ref, primal) = z2d(dx[], primal)  # mutable structs
+z2d(dx::Union{Base.RefValue,ByRef}, primal) = ref_tangent(dx)  # mutable structs

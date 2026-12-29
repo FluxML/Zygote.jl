@@ -5,24 +5,26 @@ function ChainRulesCore.rrule(
     return convert(T, x), convert_pullback
 end
 
-# The conjugate derivative of `x^p`. For `p == 0` it is zero everywhere, and is returned before
-# `x^(p - 1)` is evaluated: that is `inv(x)`, which throws for `x == 0//1` and would give
-# `0 * Inf == NaN` for floats. The zero has the type the general formula would give.
-function _literal_pow_df(x, ::Val{p}) where {p}
-    p == 0 && return zero(conj(p * inv(oneunit(x))))
-    return conj(p * Base.literal_pow(^, x, Val(p - 1)))
+# The conjugate derivative of `x^p`. For `p == 0` it is zero everywhere, and `x^(p - 1)` is not
+# evaluated: that is `inv(x)`, which throws for `x == 0//1` and would give `0 * Inf == NaN` for
+# floats. The zero has the type the general formula would give.
+_literal_pow_df(x, ::Val{p}) where {p} = conj(p * Base.literal_pow(^, x, Val(p - 1)))
+_literal_pow_df(x, ::Val{0}) = zero(conj(0 * inv(oneunit(x))))
+
+# The product of a cotangent and a local derivative, where a zero `df` (e.g. that of `x^2` at
+# `x == 0`) is a strong zero: it gives zero even if `ȳ` is infinite or `NaN`, as happens for
+# `sqrt(x^2)` at the cusp `x == 0` (#1598). Any other zero is that of `ȳ * df`, so that nested AD
+# still gets the derivative with respect to `df` (#726).
+function _pow_grad(ȳ, df)
+    dx = ȳ * df
+    return iszero(df) && !iszero(dx) ? zero(dx) : dx
 end
 
 function ChainRulesCore.rrule(
     ::ZygoteRuleConfig, ::typeof(Base.literal_pow), ::typeof(^), x::Number, ::Val{p}
 ) where {p}
     function literal_pow_pullback(Δ)
-        df = _literal_pow_df(x, Val(p))
-        # When the local derivative `df` is exactly zero (e.g. `x^2` at `x == 0`),
-        # the gradient contribution is zero even if `Δ` is infinite or `NaN`. This
-        # avoids spurious `NaN`s from `0 * Inf` for functions like `sqrt(x^2)`
-        # at the cusp `x == 0` (see FluxML/Zygote.jl#1598).
-        dx = iszero(df) ? zero(Δ * df) : Δ * df
+        dx = _pow_grad(Δ, _literal_pow_df(x, Val(p)))
         return (NoTangent(), NoTangent(), dx, NoTangent())
     end
     return Base.literal_pow(^,x,Val(p)), literal_pow_pullback

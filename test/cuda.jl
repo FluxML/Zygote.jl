@@ -1,13 +1,19 @@
 using LinearAlgebra
 using SparseArrays
 using CUDA
-using CUDA.CUSPARSE: CuSparseMatrixCSC
+@static if isdefined(CUDA, :cuSPARSE)
+  using CUDA.cuSPARSE: CuSparseMatrixCSC
+else
+  using CUDA.CUSPARSE: CuSparseMatrixCSC
+end
 using FillArrays: Fill
 using ChainRulesCore: ChainRulesCore, ProjectTo, NoTangent, unthunk
 using Zygote: Grads
 using Random: Random, randn!
+using StaticArrays: SVector
 import FiniteDifferences
 import ForwardDiff
+import NNlib
 
 CUDA.allowscalar(false)
 
@@ -56,6 +62,47 @@ end
   @test gradient(x -> sum(collect(x)), cu(r))[1] isa CUDA.CuArray
   @test gradient((x,cy) -> sum(x * Array(cy)) + sum(cy'), r, cu(r))[2] isa CUDA.CuArray
   @test collect(gradient(x -> sum(abs2, Array(x)), cu(r))[1]) ≈ gradient(x -> sum(abs2, Array(x)), r)[1]
+
+  # https://github.com/FluxML/Zygote.jl/issues/795 : not only an `Array`
+  b = r .> 0.5
+  @testset "$f" for f in (cu, CuArray, CuArray{Float32})
+    @test collect(gradient(x -> sum(x .* f(b)), cu(r))[1]) == b
+  end
+  @test gradient(b -> sum(cu(b)), b) == (nothing,)
+  @test gradient(x -> sum(abs2, CuArray(view(x, 1:2, :))), r)[1] ≈ [2 .* r[1:2, :]; zeros(1, 3)]
+  @test gradient(x -> sum(abs2, CuArray{Float64}(x)), cu(r))[1] isa CuArray{Float32}
+  @test gradient(x -> sum(abs2, CuArray(x)), cu(sparse(r)))[1] isa CuSparseMatrixCSC
+  @test gradient(x -> sum(abs2, CuArray(x)), cu(sparse(r[:, 1])))[1] isa CuArray
+end
+
+# https://github.com/FluxML/Zygote.jl/issues/730
+@testset "constructors of CuArrays" begin
+  x = cu(Float32[1, 2])
+  @testset "$f" for f in (CUDA.ones, CUDA.zeros, CUDA.rand, CUDA.randn, CUDA.rand_logn, CUDA.rand_poisson)
+    dx, dn = gradient((x, n) -> sum(x) * length(f(n)), x, 3)
+    @test collect(dx) == [3, 3] && dn === nothing
+    T = eltype(f(1))
+    @test collect(gradient(x -> sum(x) * length(f(T, (3, 2))), x)[1]) == [6, 6]
+  end
+  @test collect(gradient(x -> sum(x .* CUDA.ones(size(x)...)), x)[1]) == [1, 1]
+  @test gradient(x -> sum(x .* CUDA.rand_logn(2; mean = 0.0, stddev = 1.0)), x)[1] isa CuArray
+  @testset "keywords of $f" for (f, g) in ((CUDA.randn, identity), (CUDA.rand_logn, exp))
+    draw(μ, σ) = (CUDA.seed!(1); f(Float32, 4; mean = μ, stddev = σ))
+    CUDA.seed!(1)
+    z = collect(CUDA.randn(Float32, 4))
+    y, back = pullback(draw, 0.5, 2f0)
+    @test y isa CuArray{Float32} && collect(y) ≈ g.(0.5f0 .+ 2f0 .* z) ≈ collect(draw(0.5, 2f0))
+    dg = g === exp ? collect(y) : ones(4)
+    @test all(back(CUDA.ones(Float32, 4)) .≈ (sum(dg), sum(dg .* z)))
+    @test gradient(σ -> sum(f(3; stddev = σ)), 2.0)[1] isa Float64
+  end
+  @test collect(gradient(x -> (CUDA.seed!(1); sum(x)), x)[1]) == [1, 1]
+  @test collect(gradient(x -> sum(x) * length(CuArray{Float32}(undef, 3)), x)[1]) == [3, 3]
+
+  @testset "fill($v, $dims...)" for (v, dims) in ((3f0, (2, 3)), (1f0 + 2f0im, ((2, 3),)), (3, (2,)), (true, (2,)))
+    @test gradient((v, dims...) -> sum(abs2, CUDA.fill(v, dims...)), v, dims...) ==
+          gradient((v, dims...) -> sum(abs2, fill(v, dims...)), v, dims...)
+  end
 end
 
 @testset "broadcasting" begin
@@ -331,6 +378,48 @@ end
   @test gradient(s -> sum(mul.(cu(F), s)), 2f0)[1] ≈ sum(F)
 end
 
+@testset "second-order GPU broadcasts (#1827)" begin
+  f(x, y) = x * y + 1
+  loss(x, y) = sum(abs2, f.(x, y))
+  grad_x(x, y) = first(gradient(loss, x, y))
+  x = cu(Float32[1, 2])
+
+  g = gradient((x, y) -> sum(grad_x(x, y)), x, cu(Float32[3, 4]))
+  @test map(collect, g) == (Float32[18, 32], Float32[14, 34])
+
+  dx, dz = gradient((x, z) -> sum(abs2, grad_x(x, z)), x, cu(ComplexF32[im, 2]))
+  @test dx isa CuArray{Float32}
+  @test dz isa CuArray{ComplexF32}
+  @test (collect(dx), collect(dz)) == (Float32[8, 320], ComplexF32[8 + 16im, 720])
+end
+
+# More cases on JLArrays, in chainrules.jl
+struct Moments{T}; μ::T; σ::T; end
+@testset "broadcasts of structs (#1116)" begin
+  same(a, b) = a ≈ b
+  same(a::NamedTuple, b::NamedTuple) = keys(a) == keys(b) && all(map(same, Tuple(a), Tuple(b)))
+  same(a::CuArray, b::Array) = all(map(same, Array(a), b))
+  gpu(x) = x isa Array ? cu(x) : x
+  logdensity(d, y) = -abs2((y - d.μ) / d.σ) / 2
+  shift(d, v, s) = Moments(d.μ + v * s, d.σ)
+  μ, σ, y = Float32[0.1, 0.2, 0.3], Float32[0.5, 0.7, 0.9], Float32[1, 2, 3]
+  z = ComplexF32[1 + 2im, 3 - im, -im]
+  for (f, args...) in [
+      ((μ, σ, y) -> (d = Moments.(μ, σ); sum(logdensity.(d, y)) + sum(d -> d.μ * d.σ, d)), μ, σ, y),
+      ((v, x) -> sum(norm.(v .* x)), [SVector{3}(1f0, i, -i) for i in 1:3], 2f0),
+      ((d, y, s) -> sum(d -> d.μ^2 * d.σ, shift.(d, y', s)), Moments.(μ, σ), y, 0.1f0),
+      ((μ, z) -> (d = ((μ, z) -> (a = (z, 2), b = SVector(μ, 2μ))).(μ, z); sum(d -> abs2(d.a[1]) * sum(d.b), d)), μ, z),
+      ((y, d) -> sum(y -> logdensity(d, y), y), y, Moments(1f0, 2f0)),
+    ]
+    @test all(map(same, gradient(f, map(gpu, args)...), gradient(f, args...)))
+  end
+  @test first(pullback((μ, σ) -> Moments.(μ, σ), cu(μ), cu(σ))) isa CuArray{Moments{Float32}}
+
+  loss(μ, σ) = sum(d -> d.μ^2 * d.σ, Moments.(μ, σ))
+  g = gradient((μ, σ) -> sum(abs2, gradient(loss, μ, σ)[1]), cu(μ), cu(σ))
+  @test all(map(same, g, (8 .* μ .* σ .^ 2, 8 .* μ .^ 2 .* σ)))
+end
+
 # Nested dot-broadcasts are differentiated as one broadcast of `Dual`s, but for nodes with their own rules. #1695
 fusedact(x) = x > 0 ? x : x / 10
 function ChainRulesCore.rrule(::typeof(Broadcast.broadcasted), ::typeof(fusedact), x::AbstractArray{<:Real})
@@ -379,7 +468,7 @@ end
   @test j1 ≈ cu(res1)
 
   res2 = jacobian(x -> x ./ sum(x), collect(1:3f0))[1]
-  j2 = jacobian(() -> v1 ./ sum(v1), Params([v1]))
+  j2 = @test_deprecated jacobian(() -> v1 ./ sum(v1), Params([v1]))
   @test j2[v1] isa CuArray
   @test j2[v1] ≈ cu(res2)
 end
@@ -408,8 +497,8 @@ end
   w, b = rand(2) |> cu, rand(2) |> cu
   x1, x2 = rand(2) |> cu, rand(2) |> cu
 
-  gs1 = gradient(() -> sum(w .* x1), Params([w]))
-  gs2 = gradient(() -> sum(w .* x2), Params([w]))
+  gs1 = @test_deprecated gradient(() -> sum(w .* x1), Params([w]))
+  gs2 = @test_deprecated gradient(() -> sum(w .* x2), Params([w]))
 
   @test .- gs1 isa Grads
   @test gs1 .- gs2 isa Grads
@@ -425,8 +514,8 @@ end
   gs1 .+= gs2
   @test gs12[w] ≈ gs1[w]
 
-  gs3 = gradient(() -> sum(w .* x1), Params([w, b])) # grad nothing with respect to b
-  gs4 = gradient(() -> sum(w .* x2 .+ b), Params([w, b]))
+  gs3 = @test_deprecated gradient(() -> sum(w .* x1), Params([w, b])) # grad nothing with respect to b
+  gs4 = @test_deprecated gradient(() -> sum(w .* x2 .+ b), Params([w, b]))
 
   @test .- gs3 isa Grads
   @test gs3 .- gs4 isa Grads
@@ -443,6 +532,53 @@ end
   @test gs3 isa Grads
 
   @test_throws ArgumentError gs1 .+ gs4
+end
+
+@testset "getindex and view" begin
+  # the cotangent of `y` is `reshape(Δ', size(y))`, which is not an `AnyGPUArray`
+  nested(y) = sum(abs2, reshape(y, 2, :)' .* 2)
+  slices(x, i) = sum(abs2, x[:, i]) + sum(abs2, x[i, 2:3]) + sum(abs2, view(x, i, i)) + sum(abs2, x[:, 2]) +
+    nested(x[:, i]) + nested(x[:, 1:2]) + nested(x) + nested(x)
+  i = [3, 1, 3]
+  @testset "$T" for T in (Float32, Float16, ComplexF32)
+    x = rand(T, 4, 4)
+    g = gradient(slices, x, i)[1]
+    for i in (i, cu(i))
+      g_gpu = gradient(slices, cu(x), i)[1]
+      @test g_gpu isa CuArray{T}
+      @test collect(g_gpu) ≈ g
+    end
+  end
+
+  x = rand(Float32, 4, 4)
+  mask = x .> 0.5f0
+  @test collect(gradient(x -> sum(abs2, x[mask]), cu(x))[1]) ≈ 2 .* x .* mask
+  @test collect(gradient(x -> sum(abs2, x[x .> 0.5f0]), cu(x))[1]) ≈ 2 .* x .* mask
+  @test_throws BoundsError gradient(x -> sum(x[:, [5]]), cu(x))
+
+  for op in (getindex, view)
+    idx = cu([1, 3])
+    _, back = pullback(op, CUDA.ones(3), idx)
+    idx .= 2
+    @test Array(back(CUDA.ones(2))[1]) == [1, 0, 1]
+  end
+
+  g_gpu = CUDA.allowscalar(() -> gradient(x -> x[2] * x[1, 2], cu(x))[1])
+  @test g_gpu isa CuArray{Float32}
+  @test collect(g_gpu) == gradient(x -> x[2] * x[1, 2], x)[1]
+
+  cubes(x, i) = sum(x[:, i] .^ 3)
+  second(x, i) = gradient(x -> sum(abs2, gradient(cubes, x, i)[1]), x)[1]
+  @test collect(second(cu(x), i)) ≈ second(x, i)
+
+  # in a loop, each slice is added in place
+  loop(x) = (s = 0f0; for j in axes(x, 2); s += sum(abs2, x[:, [j, j]]); end; s)
+  x = CUDA.rand(Float32, 100, 100)
+  @test gradient(loop, x)[1] ≈ 4 .* x
+  @test CUDA.@allocated(gradient(loop, x)) < 20 * sizeof(x)
+  columns(x) = sum(sum(abs2, view(x, :, j)) for j in axes(x, 2))
+  @test gradient(columns, x)[1] ≈ 2 .* x
+  @test CUDA.@allocated(gradient(columns, x)) < 20 * sizeof(x)
 end
 
 @testset "vcat scalar indexing" begin
