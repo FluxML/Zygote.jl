@@ -289,6 +289,34 @@ const EmptyReduceError = typeof(try sum(a^2 for a in Float64[]) catch e; e end)
   @test gradient(x -> sum(prod(abs2, x; dims=1)), zeros(0, 3)) == (zeros(0, 3),)
   @test gradient((x, p) -> sum(prod(abs2, x; dims=1, init=p)), zeros(0, 3), 2.0) == (zeros(0, 3), 3.0)
 
+  # more `dims` cases: integer, range and vector `dims`, keyword order, zeros, direct `mapreduce` calls
+  @test gradtest(x -> sum(prod(sin, x; dims=2)), (3, 4))
+  @test gradtest(x -> sum(prod(abs2, x; dims=[2])), (3, 4))
+  @test gradtest(x -> sum(prod(abs2, x; init=2.0, dims=1)), (3, 4))
+  @test gradtest(x -> sum(prod(abs2, x; dims=(1, 3))), (2, 3, 4))
+  x = [1.0 2.0 0.5; 3.0 -1.0 2.0]
+  @test gradient(x -> sum(prod(abs2, x; dims=2)), x) == ([2.0 1.0 4.0; 24.0 -72.0 36.0],)
+  @test gradient(x -> sum(mapreduce(abs2, Base.mul_prod, x; dims=1)), x) == ([18.0 4.0 4.0; 6.0 -8.0 1.0],)
+  @test gradient(x -> sum(mapreduce(abs2, Base.mul_prod, x; init=3.0, dims=1)), x) == ([54.0 12.0 12.0; 18.0 -24.0 3.0],)
+  @test gradient(x -> sum(prod(identity, x; dims=1)), [0.0 2.0; 3.0 0.0]) == ([3.0 0.0; 0.0 2.0],)
+  @test gradient(x -> sum(prod(identity, x; dims=2)), [0.0 2.0 0.0; 3.0 0.0 1.0]) == ([0.0 0.0 0.0; 0.0 3.0 0.0],)
+  @test gradient((x, p) -> sum(prod(abs2, x; init=p, dims=2)), x, 2.0)[2] ≈ sum(prod(abs2, x; dims=2))
+
+  # calls that already work without `dims`, or with `dims=:`, keep their previous behaviour:
+  # Base only passes `dims` on to `mapreduce` when it is not `:`
+  @test gradient(x -> prod(a -> a > 0 ? a : 1.0, x; init=2.0), [1.5, -2.0]) == ([2.0, 0.0],)
+  @test Zygote.withgradient(p -> prod(identity, 1:25; init=p), 1.0).val == prod(identity, 1:25; init=1.0) == 1.5511210043330986e25
+  @test Zygote.withgradient(x -> prod(identity, x; init=1f-30), Float32[1f30, 1f30]).val === 1.0f30
+  @test gradient(x -> prod(abs2, x; init=3.0), fill(2.0)) == (fill(12.0),)
+  @test gradient(x -> prod(abs2, x; dims=:), fill(2.0)) == (fill(4.0),)
+  @test gradient(y -> sum(abs2, gradient(z -> prod(identity, z; dims=:), y)[1]), [1.5, -2.0, 0.5]) == ([12.75, -10.0, 6.25],)
+  @test hessian(z -> prod(identity, z; init=2.0), [0.0, 3.0, 4.0]) == [0.0 8.0 6.0; 8.0 0.0 0.0; 6.0 0.0 0.0]
+  @test hessian(z -> prod(identity, z; dims=:), [0.0, 3.0, 4.0]) == [0.0 4.0 3.0; 4.0 0.0 0.0; 3.0 0.0 0.0]
+  x = [1.0, 2.0, 0.5]
+  @test gradient(x -> prod(abs2, x; init=2.0), x) == ([4.0, 2.0, 8.0],)
+  @test gradient(x -> prod(abs2, x; dims=:), x) == gradient(x -> prod(abs2, x), x) == ([2.0, 1.0, 4.0],)
+  @test gradient(x -> prod(abs2, x; dims=:, init=2.0), x) == ([4.0, 2.0, 8.0],)
+
   # the generic path is quadratic in the length (#1691): ~32 MiB for this input
   x = rand(2000)
   for g in (x -> mapreduce(abs2, +, x), x -> mapreduce(abs2, *, x), x -> reduce(+, x), x -> reduce(*, x),

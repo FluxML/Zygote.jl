@@ -500,15 +500,18 @@ function _pullback(cx::AContext, ::Core.kwftype(typeof(mapreduce)), kws::NamedTu
   return y, mapreduce_kw_pullback
 end
 
-# `prod(f, xs; dims, init)` calls `mapreduce(f, Base.mul_prod, xs; ...)`, whose generic
-# Base method writes into its output array, so route it to the `mapreduce` path above.
-function _pullback(cx::AContext, ::Core.kwftype(typeof(prod)), kws::NamedTuple,
-                   ::typeof(prod), f, xs::AbstractArray)
-  isempty(xs) && return prod(f, xs; kws...),
-                        Δ -> (nothing, _empty_kw_tangent(kws, Δ), nothing, nothing, zero.(xs))
+# `prod(f, xs; dims)` is `mapreduce(f, Base.mul_prod, xs; dims)`, which fills its output
+# in place (#1801). Base passes `dims` on only when it is not `:`, so hooking `mapreduce`
+# here, for keyword sets that contain `dims`, leaves `prod(f, xs; init)` and
+# `prod(f, xs; dims=:)` on the path they already use.
+function _pullback(cx::AContext, ::Core.kwftype(typeof(mapreduce)),
+                   kws::Union{NamedTuple{(:dims,)}, NamedTuple{(:dims, :init)}, NamedTuple{(:init, :dims)}},
+                   ::typeof(mapreduce), f, ::typeof(Base.mul_prod), xs::AbstractArray)
+  isempty(xs) && return mapreduce(f, Base.mul_prod, xs; kws...),
+                        Δ -> (nothing, _empty_kw_tangent(kws, Δ), nothing, nothing, nothing, zero.(xs))
   y, back = _pullback(cx, _mapreduce_kw, kws, f, *, xs)
-  prod_kw_pullback(Δ) = (b = back(Δ); b === nothing ? nothing : (nothing, b[2], nothing, b[3], b[5]))
-  return y, prod_kw_pullback
+  mul_prod_kw_pullback(Δ) = (b = back(Δ); b === nothing ? nothing : (nothing, b[2], nothing, b[3], nothing, b[5]))
+  return y, mul_prod_kw_pullback
 end
 
 # The ChainRules rules for `foldl` and `accumulate` work out the cotangent of `init`, but
