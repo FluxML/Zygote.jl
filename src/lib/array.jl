@@ -636,6 +636,20 @@ function _pullback(cx::AContext, ::Core.kwftype(typeof(mapreduce)), kws::NamedTu
   return y, mapreduce_kw_pullback
 end
 
+# `prod(f, xs; dims)` is `mapreduce(f, Base.mul_prod, xs; dims)`, which fills its output
+# in place (#1801). Base passes `dims` on only when it is not `:`, so hooking `mapreduce`
+# here, for keyword sets that contain `dims`, leaves `prod(f, xs; init)` and
+# `prod(f, xs; dims=:)` on the path they already use.
+function _pullback(cx::AContext, ::Core.kwftype(typeof(mapreduce)),
+                   kws::Union{NamedTuple{(:dims,)}, NamedTuple{(:dims, :init)}, NamedTuple{(:init, :dims)}},
+                   ::typeof(mapreduce), f, ::typeof(Base.mul_prod), xs::AbstractArray)
+  isempty(xs) && return mapreduce(f, Base.mul_prod, xs; kws...),
+                        Δ -> (nothing, _empty_kw_tangent(kws, Δ), nothing, nothing, nothing, zero.(xs))
+  y, back = _pullback(cx, _mapreduce_kw, kws, f, *, xs)
+  mul_prod_kw_pullback(Δ) = (b = back(Δ); b === nothing ? nothing : (nothing, b[2], nothing, b[3], nothing, b[5]))
+  return y, mul_prod_kw_pullback
+end
+
 # The ChainRules rules for `foldl` and `accumulate` work out the cotangent of `init`, but
 # cannot return it, as an `rrule` has no slot for keywords (ChainRules.jl#567, #1684).
 # These run the same algorithm, keeping each step's pullback to call them in reverse order.
