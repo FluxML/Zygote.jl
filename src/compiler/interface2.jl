@@ -147,7 +147,7 @@ function _pullback_generator(world::UInt, source, @nospecialize(self), @nospecia
     _forward_generator(world, source, _generate_pullback(ctx, world, f, args...)))
 end
 
-@eval function _pullback(ctx::AContext, f, args...)
+@eval Base.@constprop :none function _pullback(ctx::AContext, f, args...)
   $(Expr(:meta, :generated, _pullback_generator))
   $(Expr(:meta, :generated_only))
 end
