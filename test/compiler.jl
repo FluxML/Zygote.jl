@@ -89,6 +89,18 @@ big = (ntuple(_ -> 1, Zygote.MAX_BRANCHY_PULLBACK_NODES),)
 # #1784: so are those of straight-line code, with a larger budget
 @test Zygote.bounded_pullback(Tuple{typeof(sin)}, (1, 2.0)) isa Zygote.Pullback{Tuple{typeof(sin)}, Tuple{Int,Float64}}
 @test Zygote.bounded_pullback(Tuple{typeof(sin)}, (ntuple(_ -> 1, Zygote.MAX_PULLBACK_NODES),)) isa Zygote.Pullback{Tuple{typeof(sin)}, Any}
+struct SharedRecord{L,R} end
+
+@testset "pullback budget with shared type subtrees" begin
+  node = Float64
+  for _ in 1:36
+    node = SharedRecord{node,node}
+  end
+  signature = Tuple{typeof(sin)}
+  @test Zygote.bounded_pullback(signature, node()) isa Zygote.Pullback{signature,Any}
+  @test Zygote.branchy_pullback(signature, node(), Val(false)) isa Zygote.Pullback{signature,Any}
+  @test Zygote.slottypes(Tuple{Float64,Tuple{Union{Nothing,node}}}) == [Zygote.Slot{Any}]
+end
 straight(x, y) = sin(x) * cos(y) + x * y
 _, sback = Zygote._pullback(Context(), straight, 0.5, 2.0)
 @test Zygote.Pullback{typeof(sback).parameters[1], Any}(sback.t)(1.0) == sback(1.0)

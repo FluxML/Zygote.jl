@@ -36,10 +36,25 @@ const MAX_INLINE_RECORD = 256 # bytes
 # GPU arrays can store pointer-free records, including slots with inline union fields.
 isboxed(T) = !Base.datatype_pointerfree(T) && sizeof(T) > MAX_INLINE_RECORD
 
-typenodes(T::DataType) = 1 + sum(typenodes, T.parameters; init = 0)
-typenodes(T::Union) = typenodes(T.a) + typenodes(T.b)
-typenodes(T::UnionAll) = typenodes(Base.unwrap_unionall(T))
-typenodes(_) = 1
+# Stop when the budget is exhausted: a type can share subtrees whose fully
+# expanded node count is exponential in its depth.
+function remaining_type_node_budget(@nospecialize(T::DataType), budget)
+  budget -= 1
+  for parameter in T.parameters
+    budget < 0 && break
+    budget = remaining_type_node_budget(parameter, budget)
+  end
+  return budget
+end
+
+function remaining_type_node_budget(@nospecialize(T::Union), budget)
+  budget = remaining_type_node_budget(T.a, budget)
+  return budget < 0 ? budget : remaining_type_node_budget(T.b, budget)
+end
+
+remaining_type_node_budget(@nospecialize(T::UnionAll), budget) =
+  remaining_type_node_budget(Base.unwrap_unionall(T), budget)
+remaining_type_node_budget(@nospecialize(T), budget) = budget - 1
 
 # Limit type growth from nested control flow (#1697, #1754).
 const MAX_BRANCHY_PULLBACK_NODES = 1000
@@ -48,7 +63,7 @@ const MAX_BRANCHY_PULLBACK_NODES = 1000
 # backward pass rebuilds the pullback with them (`typed_pullback`), and `Pullback{F,Tuple}` marks a
 # large record that needs this.
 @generated function branchy_pullback(::Type{F}, t::T, ::Val{loopy}) where {F,T,loopy}
-  P = typenodes(T) <= MAX_BRANCHY_PULLBACK_NODES ? Pullback{F,T} :
+  P = remaining_type_node_budget(T, MAX_BRANCHY_PULLBACK_NODES) >= 0 ? Pullback{F,T} :
       loopy ? Pullback{F,Tuple} : Pullback{F,Any}
   return :($P(t))
 end
@@ -70,8 +85,13 @@ function slottypes(R)
   T = R.parameters[2]
   T isa DataType && T <: Tuple && !any(Base.isvarargtype, T.parameters) || return nothing
   S = Any[isconcretetype(U) ? U : Slot{U} for U in T.parameters]
-  sum(typenodes, (U for U in S if U <: Slot); init = 0) <= MAX_BRANCHY_PULLBACK_NODES && return S
-  return Any[isconcretetype(U) ? U : Slot{Any} for U in T.parameters]
+  budget = MAX_BRANCHY_PULLBACK_NODES
+  for U in S
+    U <: Slot || continue
+    budget = remaining_type_node_budget(U, budget)
+    budget < 0 && return Any[isconcretetype(V) ? V : Slot{Any} for V in T.parameters]
+  end
+  return S
 end
 
 @generated function slot(::Type{R}, ::Val{i}, x) where {R,i}
@@ -86,7 +106,7 @@ end
 const MAX_PULLBACK_NODES = 10_000
 
 @generated function bounded_pullback(::Type{F}, t::T) where {F,T}
-  typenodes(T) <= MAX_PULLBACK_NODES || return :(Pullback{F,Any}(t))
+  remaining_type_node_budget(T, MAX_PULLBACK_NODES) >= 0 || return :(Pullback{F,Any}(t))
   return isboxed(T) ? :(Pullback{F}(Boxed(t))) : :(Pullback{F}(t))
 end
 
