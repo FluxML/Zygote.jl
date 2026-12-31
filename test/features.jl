@@ -1124,6 +1124,15 @@ end
 end
 
 @testset "tricky broadcasting" begin
+  # Reducing a broadcast can leave an extra trailing dimension (#1585).
+  a = fill((x=1.0,), 2, 5, 3)
+  b = fill((x=2.0,), 2, 5, 1, 4)
+  add_x(u, v) = u.x + v.x
+  da, db = gradient((u, v) -> sum(add_x.(u, v)), a, b)
+  @test da == fill((x=4.0,), size(a))
+  @test db == fill((x=3.0,), size(b))
+  @test gradient(u -> sum(add_x.(u, b)), fill((x=1.0,)))[1] == fill((x=40.0,))
+
   @test gradient(x -> sum(x .+ ones(2,2)), (1,2)) == ((2,2),)
   @test gradient(x -> sum(x .+ ones(2,2)), (1,)) == ((4,),)
   @test gradient(x -> sum(x .+ ones(2,1)), (1,2)) == ((1,1),)
