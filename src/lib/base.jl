@@ -220,34 +220,94 @@ end
 
 # Build each `Task` around its final closure: since Julia 1.14 a task caches a
 # specialization of its code at construction, so `t.code` must not be replaced.
+# The tape of a differentiated task: the pullback of its code, how many times it was fetched
+# in the forward pass, how many of those fetches the current reverse pass has yet to see, the
+# cotangents of the fetches seen so far, and the task that runs the pullback. The pullback
+# must run only once per reverse pass: it may hold mutating adjoints, such as the one of
+# `put!`, which take the gradient out of a channel.
+mutable struct TaskTape
+  back
+  nfetch::Int
+  pending::Int
+  ȳ
+  backward::Union{Task,Nothing}
+  lock::ReentrantLock
+end
+TaskTape(back) = TaskTape(back, 0, 0, nothing, nothing, ReentrantLock())
+
 @adjoint! function Task(f)
   local t
   t = Task() do
     y, back = _pullback(__context__, f)
-    cache(__context__)[t] = back
+    cache(__context__)[t] = TaskTape(back)
     return y
   end
-  t, _ -> fetch(cache(__context__)[t])
+  t, function (_)
+    tape = cache(__context__)[t]
+    lock(() -> runadjoint!(tape, t), tape.lock)
+    t̄ = fetch(tape.backward)
+    # This is the task's last pullback in this reverse pass. Reset the tape for the next one,
+    # which `jacobian`, or calling the result of `pullback` again, runs.
+    lock(tape.lock) do
+      tape.pending = tape.nfetch
+      tape.ȳ = nothing
+      tape.backward = nothing
+    end
+    t̄
+  end
 end
 
-function runadjoint(cx, t, ȳ = nothing)
-  back = cache(cx)[t]
-  t̄ = Task(() -> back(ȳ))
+# Starts the backward pass of `t`, unless it has started already. It runs as its own task,
+# so that the backward passes of several tasks run in parallel.
+function runadjoint!(tape::TaskTape, t)
+  tape.backward === nothing || return
+  ȳ = tape.ȳ
+  t̄ = Task(() -> tape.back(ȳ))
   t̄.sticky = t.sticky
-  cache(cx)[t] = t̄
+  tape.backward = t̄
   schedule(t̄)
+  return
 end
+
+# `wait` and `@sync` give no cotangent. A task that is never fetched starts its backward pass
+# here, at the latest point it can. A task that is fetched leaves it to the last pullback of
+# its fetches, which has all their cotangents. The pullback of `Task` starts it if neither did.
+function waitadjoint(cx, t)
+  tape = cache(cx)[t]
+  lock(tape.lock) do
+    tape.pending == 0 && runadjoint!(tape, t)
+  end
+end
+
+function fetchadjoint(cx, t, ȳ)
+  tape = cache(cx)[t]
+  lock(tape.lock) do
+    tape.ȳ = accum(tape.ȳ, ȳ)
+    tape.pending -= 1
+    tape.pending == 0 && runadjoint!(tape, t)
+  end
+end
+
+# The cotangent of a task that was waited on or fetched. It carries nothing, since the
+# gradient of the task's code reaches its inputs through the pullback of `Task` above. But
+# it must not be `nothing`: the pullbacks of a broadcast, of `sum(f, xs)` or of a
+# comprehension over many tasks would then skip that pullback, and drop the gradient (#1836).
+struct TaskCotangent end
+accum(::TaskCotangent, ::TaskCotangent) = TaskCotangent()
 
 @adjoint! function wait(t::Task)
-  wait(t), _ -> (runadjoint(__context__, t); nothing)
+  wait(t), _ -> (waitadjoint(__context__, t); (TaskCotangent(),))
 end
 
 @adjoint! function fetch(t::Task)
-  fetch(t), ȳ -> (runadjoint(__context__, t, ȳ); nothing)
+  y = fetch(t)
+  tape = cache(__context__)[t]
+  lock(() -> (tape.nfetch += 1; tape.pending += 1), tape.lock)
+  y, ȳ -> (fetchadjoint(__context__, t, ȳ); (TaskCotangent(),))
 end
 
 @adjoint! function Base.sync_end(refs)
-  Base.sync_end(refs), _ -> foreach(t -> runadjoint(__context__, t), refs)
+  Base.sync_end(refs), _ -> foreach(t -> waitadjoint(__context__, t), refs)
 end
 
 # Need to hold onto the references here
@@ -262,7 +322,7 @@ end
   Base.sync_end(ch_copy, args...), _ -> begin
     while !isempty(dch)
       t = take!(dch)
-      runadjoint(__context__, t)
+      waitadjoint(__context__, t)
     end
   end
 end
