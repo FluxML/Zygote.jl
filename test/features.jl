@@ -1128,6 +1128,11 @@ end
   @test gradient(x -> sum(x .+ ones(2,2)), (1,)) == ((4,),)
   @test gradient(x -> sum(x .+ ones(2,1)), (1,2)) == ((1,1),)
 
+  # A tuple can have both active and inactive entries (#1584).
+  scale(a, s) = a isa Int ? 0.0 : a * s
+  @test gradient((t, y) -> sum(scale.(t, y)), (3.0, 4), [1.0, 2.0]) ==
+        ((1.0, nothing), [3.0, nothing])
+
   # https://github.com/FluxML/Zygote.jl/issues/975
   gt = gradient((x,p) -> prod(x .^ p), [3,4], (1,2))
   gv = gradient((x,p) -> prod(x .^ p), [3,4], [1,2])
