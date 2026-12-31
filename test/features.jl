@@ -514,6 +514,17 @@ end
   # Broadcasting over Ref is handled specially. Tested elsewhere too.
   @test gradient(x -> sum(sum, x .* [1,2,3]), Ref([4,5])) == ((x = [6.0, 6.0],),)
   @test gradient(x -> sum(sum, Ref(x) .* [1,2,3]), [4,5]) == ([6.0, 6.0],)
+  # A broadcast over only `Ref`s and scalars, where the `Ref` is made inside the function,
+  # gave "Need an adjoint for constructor Base.RefValue" (#1850)
+  @test gradient(a -> sin.(Ref(a)), 1.0) == (cos(1.0),)
+  @test gradient(a -> (+).(Ref(a), Ref(2a)), 1.0) == (3.0,)
+  @test gradient(v -> sum(sum.(Ref(v))), [1.0, 2.0]) == ([1.0, 1.0],)
+  @test gradient(r -> sum(identity.(r)), Ref([1.0, 2.0])) == ((x = [1.0, 1.0],),)
+  @test gradient(r -> sin.(r), Ref(1.0)) == ((x = cos(1.0),),)
+  @test gradient(r -> (x -> x[]^2).(r), Ref(Ref(3.0))) == ((x = (x = 6.0,),),)
+  @test gradient((a, b) -> (*).(a, Ref(b)), 2.0, 3.0) == (3.0, 2.0)
+  @test gradient(a -> a .* Ref(2.0), 3.0) == (2.0,)
+  @test gradient(a -> a + (x -> 1.0).(Ref(a)), 1.0) == (1.0,)
 
   # Broadcasting/ Mapping over Mutables with differring graphs for fields
   @test gradient(x -> sum(fn1574(x)), mwe1574)[1] == (; idxs = [nothing, nothing], u = [1.0, 1.0, 0.0])
