@@ -192,4 +192,16 @@ end
     @testset "$order" for order in (:sync, :fetch_wait, :wait_fetch, :fetch_twice)
       @test gradient(a -> putfetched(a, order), 2.0) == (3.0,)
     end
+
+    # Each reverse pass runs the pullback of a task again, rather than reusing the first result
+    @test Zygote.jacobian(a -> [fetch(@spawn a^2), fetch(@spawn 3a)], 2.0) == ([4.0, 3.0],)
+    y, back = Zygote.pullback(a -> fetch(@spawn a^2), 2.0)
+    @test back(1.0) == (4.0,)
+    @test back(10.0) == (40.0,)
+    y, back = Zygote.pullback(a -> (t = @spawn(a^2); fetch(t) + fetch(t)), 2.0)
+    @test back(1.0) == (8.0,)
+    @test back(2.0) == (16.0,)
+    y, back = Zygote.pullback(waited, 2.0)
+    @test back(1.0) == (6.0,)
+    @test back(2.0) == (12.0,)
 end

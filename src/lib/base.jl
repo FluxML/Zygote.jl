@@ -221,17 +221,19 @@ end
 # Build each `Task` around its final closure: since Julia 1.14 a task caches a
 # specialization of its code at construction, so `t.code` must not be replaced.
 # The tape of a differentiated task: the pullback of its code, how many times it was fetched
-# in the forward pass, the cotangents of the fetches seen so far in the reverse pass, and
-# the task that runs the pullback. The pullback must run only once: it may hold mutating
-# adjoints, such as the one of `put!`, which take the gradient out of a channel.
+# in the forward pass, how many of those fetches the current reverse pass has yet to see, the
+# cotangents of the fetches seen so far, and the task that runs the pullback. The pullback
+# must run only once per reverse pass: it may hold mutating adjoints, such as the one of
+# `put!`, which take the gradient out of a channel.
 mutable struct TaskTape
   back
   nfetch::Int
+  pending::Int
   ȳ
   backward::Union{Task,Nothing}
   lock::ReentrantLock
 end
-TaskTape(back) = TaskTape(back, 0, nothing, nothing, ReentrantLock())
+TaskTape(back) = TaskTape(back, 0, 0, nothing, nothing, ReentrantLock())
 
 @adjoint! function Task(f)
   local t
@@ -243,7 +245,15 @@ TaskTape(back) = TaskTape(back, 0, nothing, nothing, ReentrantLock())
   t, function (_)
     tape = cache(__context__)[t]
     lock(() -> runadjoint!(tape, t), tape.lock)
-    fetch(tape.backward)
+    t̄ = fetch(tape.backward)
+    # This is the task's last pullback in this reverse pass. Reset the tape for the next one,
+    # which `jacobian`, or calling the result of `pullback` again, runs.
+    lock(tape.lock) do
+      tape.pending = tape.nfetch
+      tape.ȳ = nothing
+      tape.backward = nothing
+    end
+    t̄
   end
 end
 
@@ -265,7 +275,7 @@ end
 function waitadjoint(cx, t)
   tape = cache(cx)[t]
   lock(tape.lock) do
-    tape.nfetch == 0 && runadjoint!(tape, t)
+    tape.pending == 0 && runadjoint!(tape, t)
   end
 end
 
@@ -273,8 +283,8 @@ function fetchadjoint(cx, t, ȳ)
   tape = cache(cx)[t]
   lock(tape.lock) do
     tape.ȳ = accum(tape.ȳ, ȳ)
-    tape.nfetch -= 1
-    tape.nfetch == 0 && runadjoint!(tape, t)
+    tape.pending -= 1
+    tape.pending == 0 && runadjoint!(tape, t)
   end
 end
 
@@ -292,7 +302,7 @@ end
 @adjoint! function fetch(t::Task)
   y = fetch(t)
   tape = cache(__context__)[t]
-  lock(() -> tape.nfetch += 1, tape.lock)
+  lock(() -> (tape.nfetch += 1; tape.pending += 1), tape.lock)
   y, ȳ -> (fetchadjoint(__context__, t, ȳ); (TaskCotangent(),))
 end
 
