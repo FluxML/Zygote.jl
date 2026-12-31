@@ -351,12 +351,18 @@ _dual_safearg(x) = false
   return y, broadcast_back(∇broadcasted, args...)
 end
 
+# A broadcast over only `Ref`s and scalars calls `f` on the contents of each `Ref`, so the
+# pullback gets the cotangent of the contents. Wrap it as the cotangent of the `Ref` itself,
+# like `unbroadcast(::Base.RefValue, x̄)` does for broadcasts over arrays (#1850).
+_cotangent0(::Base.RefValue, dx) = dx === nothing ? nothing : (x = dx,)
+_cotangent0(_, dx) = dx
+
 @adjoint function broadcasted(::AbstractArrayStyle{0}, f, args...)
   y, ∂b = _broadcast((x...) -> _pullback(__context__, f, x...), args...)
   function ∇broadcasted0(ȳ)
     dxs = ∂b(ȳ)
     dxs === nothing && return nothing
-    (nothing, dxs...)
+    (nothing, dxs[1], map(_cotangent0, args, Base.tail(dxs))...)
   end
   y, ∇broadcasted0
 end
