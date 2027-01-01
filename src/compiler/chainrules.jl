@@ -356,7 +356,13 @@ z2d(::Tuple{Vararg{Nothing}}, ::Tuple) = NoTangent()  # collapse all-zero case
 z2d(dx, ::Any) = dx
 z2d(dx::AbstractArray{<:Number}, primal::AbstractArray) = dx
 z2d(dx::AbstractArray{<:AbstractArray{<:Number}}, primal::AbstractArray) = dx
-z2d(dx::AbstractArray, primal::AbstractArray) = map(z2d, dx, primal)
+function z2d(dx::AbstractArray, primal::AbstractArray)
+  # Align the primal with dx so map preserves trailing singleton dimensions.
+  if ndims(dx) != ndims(primal) && length(dx) == length(primal)
+    return map(z2d, dx, reshape(primal, axes(dx)))
+  end
+  return map(z2d, dx, primal)
+end
 #=
 # As an optimisation, we can convert by `reinterpret` for bitstypes, e.g. arrays of tuples of numbers
 function z2d(dx::AbstractArray{S}, primal::AbstractArray{P}) where {S,P}
