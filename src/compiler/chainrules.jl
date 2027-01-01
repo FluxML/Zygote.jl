@@ -357,8 +357,11 @@ z2d(dx, ::Any) = dx
 z2d(dx::AbstractArray{<:Number}, primal::AbstractArray) = dx
 z2d(dx::AbstractArray{<:AbstractArray{<:Number}}, primal::AbstractArray) = dx
 function z2d(dx::AbstractArray, primal::AbstractArray)
-  # With different ranks, map flattens the result before ProjectTo can reshape it.
-  ndims(dx) == ndims(primal) ? map(z2d, dx, primal) : broadcast(z2d, dx, primal)
+  # Preserve trailing singleton dimensions without expanding a malformed gradient.
+  if ndims(dx) != ndims(primal) && length(dx) == length(primal)
+    return broadcast(z2d, dx, primal)
+  end
+  return map(z2d, dx, primal)
 end
 #=
 # As an optimisation, we can convert by `reinterpret` for bitstypes, e.g. arrays of tuples of numbers

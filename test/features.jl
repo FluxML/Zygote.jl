@@ -1132,6 +1132,7 @@ end
   @test da == fill((x=4.0,), size(a))
   @test db == fill((x=3.0,), size(b))
   @test gradient(u -> sum(add_x.(u, b)), fill((x=1.0,)))[1] == fill((x=40.0,))
+  @test_throws DimensionMismatch Zygote._project(a, fill((x=1.0,), 2, 5, 1, 1))
 
   @test gradient(x -> sum(x .+ ones(2,2)), (1,2)) == ((2,2),)
   @test gradient(x -> sum(x .+ ones(2,2)), (1,)) == ((4,),)
