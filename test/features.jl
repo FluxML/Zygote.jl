@@ -1134,6 +1134,10 @@ end
   @test gradient(u -> sum(add_x.(u, b)), fill((x=1.0,)))[1] == fill((x=40.0,))
   @test_throws DimensionMismatch Zygote._project(a, fill((x=1.0,), 2, 5, 1, 1))
 
+  # A row and a vector have the same length but broadcast to a square matrix.
+  dx = fill((x=1.0,), 1, 6)
+  @test size(Zygote.z2d(dx, vec(dx))) == (1, 6)
+
   @test gradient(x -> sum(x .+ ones(2,2)), (1,2)) == ((2,2),)
   @test gradient(x -> sum(x .+ ones(2,2)), (1,)) == ((4,),)
   @test gradient(x -> sum(x .+ ones(2,1)), (1,2)) == ((1,1),)

@@ -357,9 +357,9 @@ z2d(dx, ::Any) = dx
 z2d(dx::AbstractArray{<:Number}, primal::AbstractArray) = dx
 z2d(dx::AbstractArray{<:AbstractArray{<:Number}}, primal::AbstractArray) = dx
 function z2d(dx::AbstractArray, primal::AbstractArray)
-  # Preserve trailing singleton dimensions without expanding a malformed gradient.
+  # Align the primal with dx so map preserves trailing singleton dimensions.
   if ndims(dx) != ndims(primal) && length(dx) == length(primal)
-    return broadcast(z2d, dx, primal)
+    return map(z2d, dx, reshape(primal, axes(dx)))
   end
   return map(z2d, dx, primal)
 end
