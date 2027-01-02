@@ -190,9 +190,10 @@ The issue tracker has a label for [second order](https://github.com/FluxML/Zygot
 Often using a different AD system over Zygote is a better solution.
 This is what [`hessian`](@ref) does, using ForwardDiff over Zygote, but other combinations are possible.
 
-Zygote differentiates most ForwardDiff calls by forward over forward mode. For
-`ForwardDiff.jacobian(f, x)` and `ForwardDiff.hessian(f, x)` with a closure `f` and explicit gradients,
-it uses ForwardDiff over Zygote so gradients reach the values captured by `f`.
+For `ForwardDiff.derivative(f, x)`, `ForwardDiff.gradient(f, x)`, `ForwardDiff.jacobian(f, x)`,
+and `ForwardDiff.hessian(f, x)` with a closure `f` and explicit gradients,
+Zygote uses ForwardDiff over Zygote so gradients reach the values captured by `f`.
+Other ForwardDiff calls are differentiated by forward over forward mode.
 Recomputation replays draws from `Random.default_rng()` and, when CUDA is loaded and functional,
 `CUDA.default_rng()` on the active device, as in [`Zygote.checkpointed`](@ref).
 If ForwardDiff advances either generator across multiple chunks, Zygote falls back to forward over forward mode.
