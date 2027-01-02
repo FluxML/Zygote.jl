@@ -177,7 +177,9 @@ struct FwdRevTag{F} end
 
 # Tag on `f` and on the types of what is seeded and contracted, so that nested sweeps get distinct tags
 _fwdrev_valtype(x::Real) = typeof(x)
+_fwdrev_valtype(x::Complex) = typeof(real(x))
 _fwdrev_valtype(x::AbstractArray{<:Real}) = eltype(x)
+_fwdrev_valtype(x::AbstractArray{Complex{T}}) where {T<:Real} = T
 _fwdrev_valtype(x::Union{AbstractArray,Tuple,NamedTuple}) = mapreduce(_fwdrev_valtype, promote_type, x; init = Bool)
 _fwdrev_valtype(x) = Bool
 
@@ -458,8 +460,10 @@ end
 _pullback(::Context{true}, ::typeof(hvp), f, x, v) =
   error("`Zygote.hvp` cannot be differentiated within implicit `Params`, use explicit gradients instead")
 
-## `ForwardDiff.jacobian` and `ForwardDiff.hessian` of a closure, differentiated by forward over reverse
+## `ForwardDiff.derivative`, `ForwardDiff.gradient`, `ForwardDiff.jacobian` and `ForwardDiff.hessian` of a closure, differentiated by forward over reverse
 
+_pullback(cx::Context{false}, op::typeof(ForwardDiff.derivative), f, x) = _forwarddiff_pullback(cx, op, f, x)
+_pullback(cx::Context{false}, op::typeof(ForwardDiff.gradient), f, x) = _forwarddiff_pullback(cx, op, f, x)
 _pullback(cx::Context{false}, op::typeof(ForwardDiff.jacobian), f, x) = _forwarddiff_pullback(cx, op, f, x)
 _pullback(cx::Context{false}, op::typeof(ForwardDiff.hessian), f, x) = _forwarddiff_pullback(cx, op, f, x)
 
@@ -473,7 +477,7 @@ function _forwarddiff_pullback(cx, op, f::F, x) where F
     Δ isa Union{Nothing,AbstractZero} && return nothing
     ∂ = try
       # Different chunks can sample different functions, which a single sweep cannot contract.
-      if rng_state !== nothing && ForwardDiff.chunksize(ForwardDiff.Chunk(x)) < length(x)
+      if rng_state !== nothing && op !== ForwardDiff.derivative && !isempty(x) && ForwardDiff.chunksize(ForwardDiff.Chunk(x)) < length(x)
         throw(ArgumentError("ForwardDiff used a default RNG across multiple chunks"))
       end
       _forwarddiff_fwdrev(cx, op, f, x, Δ, rng_state)
@@ -511,6 +515,28 @@ function _fwdrev_sweep(seed, g, mut, f, x, xd)
 end
 
 _fwdrev_onehot(x, j) = LinearIndices(x) .== j
+
+function _forwarddiff_fwdrev(cx, ::typeof(ForwardDiff.derivative), f, x, Δ, rng_state)
+  T = _fwdrev_tag(f, x, Δ)
+  g = d -> _fwdrev_partial1(T, d)
+  mut = FwdRevMutables(cx)
+  ∂ = _with_checkpoint_rng(rng_state) do
+    _fwdrev_sweep(_ -> Δ, g, mut, f, x, _dualize(T, x, one(x)))
+  end
+  _fwdrev_commit!(mut)
+  return ∂
+end
+
+function _forwarddiff_fwdrev(cx, ::typeof(ForwardDiff.gradient), f, x, Δ, rng_state)
+  T = _fwdrev_tag(f, x, Δ)
+  g = d -> _fwdrev_partial1(T, d)
+  mut = FwdRevMutables(cx)
+  ∂ = _with_checkpoint_rng(rng_state) do
+    _fwdrev_sweep(y -> sensitivity(_fwdrev_value1(T, y)), g, mut, f, x, _dualize(T, x, Δ))
+  end
+  _fwdrev_commit!(mut)
+  return ∂
+end
 
 function _forwarddiff_fwdrev(cx, ::typeof(ForwardDiff.jacobian), f, x, Δ, rng_state)
   T = _fwdrev_tag(f, x, Δ)

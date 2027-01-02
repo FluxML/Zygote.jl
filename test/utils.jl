@@ -166,12 +166,15 @@ using ForwardDiff
   x = [0.1]
   y = rand(5)
   @test ForwardDiff.gradient(y->gradf1218(x,y), y) == ones(5)
-  gs = @test_logs (:warn, r"cannot track gradients") Zygote.gradient(y->gradf1218(x,y), y)
-  @test_broken gs == ones(5)
+  @test Zygote.gradient(y->gradf1218(x,y), y)[1] ≈ ones(5)
+
+  f1218_scalar(x::Real, y::AbstractVector) = x * sum(y)
+  @test Zygote.gradient(y -> ForwardDiff.derivative(x -> f1218_scalar(x, y), 0.1), y)[1] ≈ ones(5)
 end
 
 using FiniteDifferences: central_fdm, grad, to_vec
 using Random
+using StaticArrays: SVector
 using Zygote: jvp, vjp
 
 @testset "jvp and vjp" begin
@@ -294,5 +297,156 @@ end
   end)
   @test_logs (:warn, r"falls back to ForwardDiff over ForwardDiff") begin
     @test gradient(mutating_jac, 4.0, [2.0]) == (nothing, [8.0])
+  end
+end
+
+@testset "ForwardDiff derivative and gradient closure cotangents" begin
+  w = (a=4.0, b=[5.0])
+  x = [2.0 3.0]
+
+  # scalar and vector-valued `ForwardDiff.derivative`
+  d_scalar(w, t) = ForwardDiff.derivative(s -> w.a * s^3 + w.b[1] * sin(s), t)
+  y_ds, back_ds = pullback(d_scalar, w, 1.5)
+  @test y_ds ≈ 3 * w.a * 1.5^2 + w.b[1] * cos(1.5)
+  dw_ds, dt_ds = back_ds(2.5)
+  @test dw_ds.a ≈ 2.5 * 3 * 1.5^2
+  @test dw_ds.b ≈ [2.5 * cos(1.5)]
+  @test dt_ds ≈ 2.5 * (6 * w.a * 1.5 - w.b[1] * sin(1.5))
+
+  d_vec(w, t) = ForwardDiff.derivative(s -> [w.a * s^2, w.b[1] * s^3 + w.a * s], t)
+  y_dv, back_dv = pullback(d_vec, w, 2.0)
+  @test y_dv == [16.0, 64.0]
+  dw_dv, dt_dv = back_dv([3.0, 5.0])
+  @test dw_dv.a == 3.0 * 4.0 + 5.0 * 1.0
+  @test dw_dv.b == [5.0 * 12.0]
+  @test dt_dv == 3.0 * (2 * w.a) + 5.0 * (6 * w.b[1] * 2.0)
+
+  # complex-valued `ForwardDiff.derivative`
+  d_cplx(c, t) = abs2(ForwardDiff.derivative(s -> c * s^2, t))
+  @test gradient(d_cplx, 4.0 + 1.0im, 3.0) == (8 * 3.0^2 * (4.0 + 1.0im), 8 * 3.0 * abs2(4.0 + 1.0im))
+
+  # `ForwardDiff.gradient` with matrix input and structured closure
+  grad_fn(w, x) = ForwardDiff.gradient(z -> w.a * z[1]^2 * z[2] + w.b[1] * z[2]^3, x)
+  g_val, back_grad = pullback(grad_fn, w, x)
+  @test g_val == [48.0 151.0]
+  dw_g, dx_g = back_grad([2.0 3.0])
+  @test dw_g == (a=2.0 * 2 * 2.0 * 3.0 + 3.0 * 2.0^2, b=[3.0 * 3 * 3.0^2])
+  @test dx_g == [2.0 * 2 * w.a * 3.0 + 3.0 * 2 * w.a * 2.0  2.0 * 2 * w.a * 2.0 + 3.0 * 6 * w.b[1] * 3.0]
+
+  # closure capturing `x` itself (#1218)
+  @test gradient(x -> sum(ForwardDiff.gradient(y -> (x[1] * y[2])^2, x)), [1, 2])[1] == [8.0, 2.0]
+
+  # Laplacian via `ForwardDiff.jacobian` over `ForwardDiff.gradient` (#1189)
+  laplacian_fd(f, z) = tr(ForwardDiff.jacobian(y -> ForwardDiff.gradient(f, y), z))
+  g1189(a, z) = z[1] * sin(z[2] * norm(a))
+  a0 = [0.1, 0.2, 0.3]
+  ref_lap = ForwardDiff.gradient(a -> tr(ForwardDiff.hessian(z -> g1189(a, z), [0.1, 0.2])), a0)
+  @test gradient(a -> laplacian_fd(z -> g1189(a, z), [0.1, 0.2]), a0)[1] ≈ ref_lap
+  @test gradient(a -> laplacian_fd(z -> g1189(a, z), SVector(0.1, 0.2)), a0)[1] ≈ ref_lap
+
+  # multi-chunk `ForwardDiff.gradient` without RNG
+  x_big = collect(range(0.1, 1.5; length = ForwardDiff.DEFAULT_CHUNK_THRESHOLD + 3))
+  big_loss(a, z) = sum(abs2, ForwardDiff.gradient(u -> sum(a .* sin.(u) .+ u .^ 3), z))
+  @test gradient(big_loss, 2.5, x_big)[1] ≈ ForwardDiff.derivative(a -> big_loss(a, x_big), 2.5)
+  @test gradient(big_loss, 2.5, x_big)[2] ≈ ForwardDiff.gradient(z -> big_loss(2.5, z), x_big)
+
+  # mutable struct used twice inside `f` and once outside
+  mutable struct GradScale
+    a::Float64
+  end
+  (s::GradScale)(z) = s.a .* z .^ 3
+  @test gradient((s, t) -> s.a + ForwardDiff.derivative(z -> s(z) + s(z), t), GradScale(4.0), 2.0) == ((a=25.0,), 96.0)
+  @test gradient((s, z) -> s.a + sum(ForwardDiff.gradient(u -> sum(s(u) .+ s(u)), z)), GradScale(4.0), x) == ((a=79.0,), [96.0 144.0])
+
+  # captured arrays of structs
+  @test gradient((ps, t) -> ForwardDiff.derivative(z -> ps[1].a * z^3, t), [(a=4.0,)], 2.0)[1] == [(a=12.0,)]
+  @test gradient((ps, z) -> sum(ForwardDiff.gradient(u -> sum(ps[1].a .* u .^ 3), z)), [(a=4.0,)], x)[1] == [(a=39.0,)]
+
+  # constant in inner variable
+  @test gradient(a -> ForwardDiff.derivative(z -> a, 2.0), 4.0) == (0.0,)
+  @test gradient(a -> sum(ForwardDiff.gradient(z -> a, [2.0, 3.0])), 4.0) == (0.0,)
+
+  # `nothing` cotangent
+  @test pullback(ForwardDiff.derivative, s -> w.a * s^2, 1.5)[2](nothing) === nothing
+  @test pullback(ForwardDiff.gradient, z -> w.a * sum(z .^ 2), x)[2](nothing) === nothing
+
+  # nested `ForwardDiff.derivative` over `ForwardDiff.derivative`
+  @test gradient(a -> ForwardDiff.derivative(u -> ForwardDiff.derivative(v -> a * v^3, u), 2.0), 4.0) == (12.0,)
+
+  # ForwardDiff and `Zygote.hessian` over the rules, after a warm-up call with plain cotangents
+  inner_der(θ) = gradient(a -> θ * ForwardDiff.derivative(z -> a * z^3, 2.0), 4.0)[1]
+  inner_der(1.0)
+  @test ForwardDiff.derivative(inner_der, 1.0) ≈ 12.0
+
+  inner_der_x(t) = gradient(a -> ForwardDiff.derivative(z -> a * z^3, t), 4.0)[1]
+  inner_der_x(2.0)
+  @test ForwardDiff.derivative(inner_der_x, 2.0) ≈ 12.0
+
+  inner_der_a(a) = gradient(p -> sum(abs2, ForwardDiff.derivative(z -> p .* z .^ 2, 1.5)), a)[1]
+  inner_der_a([2.0, 3.0])
+  @test ForwardDiff.jacobian(inner_der_a, [2.0, 3.0]) ≈ Diagonal([18.0, 18.0])
+
+  inner_cplx_dual(t) = gradient(c -> real((t + 1im) * ForwardDiff.derivative(z -> c * z^2, 1.5)), 2.0 + 1.0im)[1]
+  inner_cplx_dual(1.0)
+  @test ForwardDiff.derivative(t -> real(inner_cplx_dual(t)), 1.0) ≈ 3.0
+  @test ForwardDiff.derivative(t -> imag(inner_cplx_dual(t)), 1.0) ≈ 0.0
+
+  inner_grad(θ) = gradient(W -> sum(θ .* ForwardDiff.gradient(z -> sum(W * z .^ 2), [2.0, 3.0])), [1.0 2; 3 4])[1]
+  inner_grad([1.0, 2.0])
+  @test ForwardDiff.jacobian(inner_grad, [1.0, 2.0]) ≈ [4.0 0.0; 4.0 0.0; 0.0 6.0; 0.0 6.0]
+
+  inner_grad_x(z0) = gradient(a -> sum(ForwardDiff.gradient(z -> a * sum(z .^ 3), z0)), 4.0)[1]
+  inner_grad_x([2.0, 3.0])
+  @test ForwardDiff.gradient(inner_grad_x, [2.0, 3.0]) ≈ [12.0, 18.0]
+
+  inner_grad_a(a) = gradient(p -> sum(abs2, ForwardDiff.gradient(z -> sum(p .* z .^ 2), [1.5, -2.0])), a)[1]
+  inner_grad_a([2.0, 3.0])
+  @test ForwardDiff.jacobian(inner_grad_a, [2.0, 3.0]) ≈ Diagonal([18.0, 32.0])
+
+  # untagged `Dual{Nothing}` from `Zygote.hessian` entering through the cotangent
+  a_const = [2.0, 3.0]
+  @test hessian(θ -> sum(abs2, θ .* ForwardDiff.derivative(z -> a_const .* z .^ 2, 1.5)), [1.0, 2.0]) ≈ Diagonal([72.0, 162.0])
+  @test hessian(θ -> sum(abs2, θ .* ForwardDiff.gradient(z -> sum(a_const .* z .^ 2), [1.5, -2.0])), [1.0, 2.0]) ≈ Diagonal([72.0, 288.0])
+
+  # `Float32` precision preserved
+  a32, x32 = Float32[2.0, 3.0], Float32[1.5, -2.0]
+  gd32 = gradient(p -> sum(abs2, ForwardDiff.derivative(z -> p .* z .^ 2, 1.5f0)), a32)[1]
+  gg32 = gradient(p -> sum(abs2, ForwardDiff.gradient(z -> sum(p .* z .^ 2), x32)), a32)[1]
+  @test gd32 isa Vector{Float32} && gd32 ≈ Float32[36.0, 54.0]
+  @test gg32 isa Vector{Float32} && gg32 ≈ Float32[36.0, 96.0]
+
+  # implicit `Params` keep falling back, with a warning
+  W = [1.0 2; 3 4]
+  @test_logs (:warn, r"cannot track gradients") match_mode=:any begin
+    @test gradient(() -> sum(ForwardDiff.derivative(t -> W * [t, t^2], 2.0)), Params([W]))[W] === nothing
+    @test gradient(() -> sum(ForwardDiff.gradient(z -> sum(W * z .^ 2), [2.0, 3.0])), Params([W]))[W] === nothing
+  end
+
+  # RNG replay (single pass for `derivative` and single-chunk `gradient`; multi-chunk `gradient` falls back)
+  random_der(a, t) = ForwardDiff.derivative(z -> rand() * a * z^2, t)
+  y_rd, back_rd = pullback(random_der, 4.0, 2.0)
+  da_rd, dt_rd = back_rd(3.0)
+  @test da_rd ≈ 3.0 * y_rd / 4.0
+  @test dt_rd ≈ 3.0 * y_rd / 2.0
+
+  random_grad(a, z) = ForwardDiff.gradient(u -> rand() * a * sum(u .^ 2), z)
+  g_rg, back_rg = pullback(random_grad, 4.0, [2.0, 3.0])
+  da_rg, dx_rg = back_rg([5.0, 7.0])
+  @test da_rg ≈ sum(g_rg .* [5.0, 7.0]) / 4.0
+  @test dx_rg ≈ (g_rg[1] / 2.0) .* [5.0, 7.0]
+
+  @test_logs (:warn, r"falls back to ForwardDiff over ForwardDiff") begin
+    @test gradient(a -> sum(random_grad(a, x_big)), 4.0) == (nothing,)
+  end
+
+  # fallback when Zygote cannot differentiate `f`
+  mutating_der(a, t) = ForwardDiff.derivative(z -> (v = [z, z]; v[1] = a * z^2; sum(v)), t)
+  @test_logs (:warn, r"falls back to ForwardDiff over ForwardDiff") begin
+    @test gradient(mutating_der, 4.0, 2.0) == (nothing, 8.0)
+  end
+
+  mutating_grad(a, z) = sum(ForwardDiff.gradient(u -> (v = copy(u); v[1] = a * u[1]^2; sum(v)), z))
+  @test_logs (:warn, r"falls back to ForwardDiff over ForwardDiff") begin
+    @test gradient(mutating_grad, 4.0, [2.0]) == (nothing, [8.0])
   end
 end
